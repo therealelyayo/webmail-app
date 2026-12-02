@@ -1,0 +1,6 @@
+{
+  "name": "webmailclient.ai",
+  "description": "Minimalist end-to-end encrypted email client, smart folder workspace, real-time collaboration hub, and enterprise REST API suite for privacy-first teams.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

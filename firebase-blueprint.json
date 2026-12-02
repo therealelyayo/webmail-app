@@ -1,0 +1,137 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Private workspace user profile and preferences.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "theme": { "type": "string", "enum": ["light", "dark"] },
+        "density": { "type": "string", "enum": ["comfortable", "compact"] },
+        "customDomain": { "type": "string", "maxLength": 120 },
+        "publicKeyFingerprint": { "type": "string", "maxLength": 96 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "displayName", "theme", "density", "customDomain", "publicKeyFingerprint", "createdAt", "updatedAt"]
+    },
+    "EmailMessage": {
+      "title": "EmailMessage",
+      "description": "End-to-end encrypted email thread message stored in user mailbox.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "senderName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "senderEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "recipientEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "subject": { "type": "string", "minLength": 1, "maxLength": 240 },
+        "preview": { "type": "string", "maxLength": 300 },
+        "body": { "type": "string", "maxLength": 12000 },
+        "encryptedPayload": { "type": "string", "maxLength": 18000 },
+        "iv": { "type": "string", "maxLength": 64 },
+        "keyFingerprint": { "type": "string", "maxLength": 96 },
+        "folder": { "type": "string", "enum": ["inbox", "sent", "drafts", "archive", "snoozed"] },
+        "smartFolder": { "type": "string", "enum": ["priority", "encrypted", "team", "updates", "general"] },
+        "isEncrypted": { "type": "boolean" },
+        "isRead": { "type": "boolean" },
+        "isStarred": { "type": "boolean" },
+        "priority": { "type": "string", "enum": ["high", "normal", "low"] },
+        "domain": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "senderName", "senderEmail", "recipientEmail", "subject", "preview", "body", "encryptedPayload", "iv", "keyFingerprint", "folder", "smartFolder", "isEncrypted", "isRead", "isStarred", "priority", "domain", "createdAt", "updatedAt"]
+    },
+    "SmartFolderRule": {
+      "title": "SmartFolderRule",
+      "description": "Deterministic smart filter rule with automated move-to-folder actions.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "matchField": { "type": "string", "enum": ["keyword", "sender", "subject", "domain", "encryption"] },
+        "matchMode": { "type": "string", "enum": ["contains", "exact", "wildcard"] },
+        "matchValue": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "targetFolder": { "type": "string", "enum": ["inbox", "sent", "drafts", "archive", "snoozed"] },
+        "enabled": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "name", "matchField", "matchMode", "matchValue", "targetFolder", "enabled", "createdAt"]
+    },
+    "CalendarEvent": {
+      "title": "CalendarEvent",
+      "description": "Encrypted team calendar event.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "startIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "endIso": { "type": "string", "minLength": 10, "maxLength": 40 },
+        "timezone": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "location": { "type": "string", "maxLength": 160 },
+        "isEncrypted": { "type": "boolean" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "startIso", "endIso", "timezone", "location", "isEncrypted", "createdAt", "updatedAt"]
+    },
+    "WorkspaceTask": {
+      "title": "WorkspaceTask",
+      "description": "Task synchronized with mailbox threads and calendar.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "status": { "type": "string", "enum": ["todo", "in_progress", "done", "archived"] },
+        "priority": { "type": "string", "enum": ["high", "medium", "low"] },
+        "dueDate": { "type": "string", "maxLength": 32 },
+        "assignee": { "type": "string", "maxLength": 120 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "status", "priority", "dueDate", "assignee", "createdAt", "updatedAt"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable activity compliance log entry.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "actorEmail": { "type": "string", "format": "email", "maxLength": 254 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "resource": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "status": { "type": "string", "enum": ["success", "denied", "warning"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "actorEmail", "action", "resource", "status", "createdAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Private user profile and workspace preferences isolated by owner UID."
+    },
+    "/messages/{messageId}": {
+      "schema": { "$ref": "#/entities/EmailMessage" },
+      "description": "End-to-end encrypted email threads owned by authenticated users."
+    },
+    "/smartFolders/{folderId}": {
+      "schema": { "$ref": "#/entities/SmartFolderRule" },
+      "description": "User-defined deterministic smart folder rules."
+    },
+    "/calendarEvents/{eventId}": {
+      "schema": { "$ref": "#/entities/CalendarEvent" },
+      "description": "Synced encrypted calendar events."
+    },
+    "/tasks/{taskId}": {
+      "schema": { "$ref": "#/entities/WorkspaceTask" },
+      "description": "Mailbox-linked project tasks with terminal archived state locking."
+    },
+    "/auditLogs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Append-only security and compliance audit logs."
+    }
+  }
+}

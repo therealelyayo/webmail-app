@@ -1,0 +1,271 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Pillar 0: Global Safety Net (Default Deny)
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    // Global Hardened Primitives
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerified() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isAdminEmail() {
+      return isVerified() && request.auth.token.email == 'michaelts259@gmail.com';
+    }
+
+    function isAdmin() {
+      return isAdminEmail() || (isVerified() && exists(/databases/$(database)/documents/admins/$(request.auth.uid)));
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    // Entity Validation Blueprints (Anti-Update-Gap)
+    function isValidUserProfile(data) {
+      return data.keys().hasAll(['uid', 'email', 'displayName', 'theme', 'density', 'customDomain', 'publicKeyFingerprint', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'email', 'displayName', 'theme', 'density', 'customDomain', 'publicKeyFingerprint', 'createdAt', 'updatedAt'])
+        && data.uid is string && data.uid.size() >= 1 && data.uid.size() <= 128 && data.uid == request.auth.uid
+        && data.email is string && data.email.size() >= 3 && data.email.size() <= 254
+        && data.displayName is string && data.displayName.size() >= 1 && data.displayName.size() <= 120
+        && data.theme is string && data.theme in ['light', 'dark']
+        && data.density is string && data.density in ['comfortable', 'compact']
+        && data.customDomain is string && data.customDomain.size() <= 120
+        && data.publicKeyFingerprint is string && data.publicKeyFingerprint.size() <= 96
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidEmailMessage(data) {
+      return data.keys().hasAll([
+          'ownerId', 'senderName', 'senderEmail', 'recipientEmail', 'subject',
+          'preview', 'body', 'encryptedPayload', 'iv', 'keyFingerprint',
+          'folder', 'smartFolder', 'isEncrypted', 'isRead', 'isStarred',
+          'priority', 'domain', 'createdAt', 'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'ownerId', 'senderName', 'senderEmail', 'recipientEmail', 'subject',
+          'preview', 'body', 'encryptedPayload', 'iv', 'keyFingerprint',
+          'folder', 'smartFolder', 'isEncrypted', 'isRead', 'isStarred',
+          'priority', 'domain', 'createdAt', 'updatedAt'
+        ])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.senderName is string && data.senderName.size() >= 1 && data.senderName.size() <= 120
+        && data.senderEmail is string && data.senderEmail.size() >= 3 && data.senderEmail.size() <= 254
+        && data.recipientEmail is string && data.recipientEmail.size() >= 3 && data.recipientEmail.size() <= 254
+        && data.subject is string && data.subject.size() >= 1 && data.subject.size() <= 240
+        && data.preview is string && data.preview.size() <= 300
+        && data.body is string && data.body.size() <= 12000
+        && data.encryptedPayload is string && data.encryptedPayload.size() <= 18000
+        && data.iv is string && data.iv.size() <= 64
+        && data.keyFingerprint is string && data.keyFingerprint.size() <= 96
+        && data.folder is string && data.folder in ['inbox', 'sent', 'drafts', 'archive', 'snoozed']
+        && data.smartFolder is string && data.smartFolder in ['priority', 'encrypted', 'team', 'updates', 'general']
+        && data.isEncrypted is bool
+        && data.isRead is bool
+        && data.isStarred is bool
+        && data.priority is string && data.priority in ['high', 'normal', 'low']
+        && data.domain is string && data.domain.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidSmartFolderRule(data) {
+      return data.keys().hasAll(['ownerId', 'name', 'matchField', 'matchMode', 'matchValue', 'targetFolder', 'enabled', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'name', 'matchField', 'matchMode', 'matchValue', 'targetFolder', 'enabled', 'createdAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.name is string && data.name.size() >= 1 && data.name.size() <= 64
+        && data.matchField is string && data.matchField in ['keyword', 'sender', 'subject', 'domain', 'encryption']
+        && data.matchMode is string && data.matchMode in ['contains', 'exact', 'wildcard']
+        && data.matchValue is string && data.matchValue.size() >= 1 && data.matchValue.size() <= 120
+        && data.targetFolder is string && data.targetFolder in ['inbox', 'sent', 'drafts', 'archive', 'snoozed']
+        && data.enabled is bool
+        && data.createdAt is timestamp;
+    }
+
+    function isValidCalendarEvent(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'startIso', 'endIso', 'timezone', 'location', 'isEncrypted', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'startIso', 'endIso', 'timezone', 'location', 'isEncrypted', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.startIso is string && data.startIso.size() >= 10 && data.startIso.size() <= 40
+        && data.endIso is string && data.endIso.size() >= 10 && data.endIso.size() <= 40
+        && data.timezone is string && data.timezone.size() >= 2 && data.timezone.size() <= 64
+        && data.location is string && data.location.size() <= 160
+        && data.isEncrypted is bool
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidWorkspaceTask(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'status', 'priority', 'dueDate', 'assignee', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'status', 'priority', 'dueDate', 'assignee', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 160
+        && data.status is string && data.status in ['todo', 'in_progress', 'done', 'archived']
+        && data.priority is string && data.priority in ['high', 'medium', 'low']
+        && data.dueDate is string && data.dueDate.size() <= 32
+        && data.assignee is string && data.assignee.size() <= 120
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAuditLog(data) {
+      return data.keys().hasAll(['ownerId', 'actorEmail', 'action', 'resource', 'status', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'actorEmail', 'action', 'resource', 'status', 'createdAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.actorEmail is string && data.actorEmail.size() >= 3 && data.actorEmail.size() <= 254
+        && data.action is string && data.action.size() >= 1 && data.action.size() <= 80
+        && data.resource is string && data.resource.size() >= 1 && data.resource.size() <= 120
+        && data.status is string && data.status in ['success', 'denied', 'warning']
+        && data.createdAt is timestamp;
+    }
+
+    // Users Collection (PII strictly isolated to owner or admin)
+    match /users/{userId} {
+      allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
+      allow list: if isAdminEmail();
+      allow create: if isVerified() && isValidId(userId) && isOwner(userId)
+        && isValidUserProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(userId) && isValidUserProfile(incoming()) && (
+        isAdmin() || (
+          isOwner(userId)
+          && incoming().uid == existing().uid
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'theme', 'density', 'customDomain', 'publicKeyFingerprint', 'updatedAt'])
+        )
+      );
+      allow delete: if isAdmin() && isValidId(userId);
+    }
+
+    // Encrypted Messages Collection
+    match /messages/{messageId} {
+      allow get: if isSignedIn() && isValidId(messageId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdminEmail());
+      allow create: if isVerified() && isValidId(messageId)
+        && isValidEmailMessage(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(messageId) && isValidEmailMessage(incoming()) && (
+        isAdmin() || (
+          existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'isStarred', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['folder', 'smartFolder', 'priority', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['subject', 'preview', 'body', 'encryptedPayload', 'iv', 'isEncrypted', 'updatedAt'])
+          )
+        )
+      );
+      allow delete: if isVerified() && isValidId(messageId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Smart Folder Rules Collection
+    match /smartFolders/{folderId} {
+      allow get: if isSignedIn() && isValidId(folderId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdminEmail());
+      allow create: if isVerified() && isValidId(folderId)
+        && isValidSmartFolderRule(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if isVerified() && isValidId(folderId) && isValidSmartFolderRule(incoming()) && (
+        isAdmin() || (
+          existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().diff(existing()).affectedKeys().hasOnly(['name', 'matchField', 'matchMode', 'matchValue', 'targetFolder', 'enabled'])
+        )
+      );
+      allow delete: if isVerified() && isValidId(folderId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Calendar Events Collection
+    match /calendarEvents/{eventId} {
+      allow get: if isSignedIn() && isValidId(eventId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdminEmail());
+      allow create: if isVerified() && isValidId(eventId)
+        && isValidCalendarEvent(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(eventId) && isValidCalendarEvent(incoming()) && (
+        isAdmin() || (
+          existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'startIso', 'endIso', 'timezone', 'location', 'isEncrypted', 'updatedAt'])
+        )
+      );
+      allow delete: if isVerified() && isValidId(eventId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Tasks Collection (with Terminal State Locking on 'archived')
+    match /tasks/{taskId} {
+      allow get: if isSignedIn() && isValidId(taskId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdminEmail());
+      allow create: if isVerified() && isValidId(taskId)
+        && isValidWorkspaceTask(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(taskId) && isValidWorkspaceTask(incoming()) && (
+        isAdmin() || (
+          existing().ownerId == request.auth.uid
+          && existing().status != 'archived'
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && (
+            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']) ||
+            incoming().diff(existing()).affectedKeys().hasOnly(['title', 'priority', 'dueDate', 'assignee', 'updatedAt'])
+          )
+        )
+      );
+      allow delete: if isVerified() && isValidId(taskId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Immutable Compliance Audit Logs Collection
+    match /auditLogs/{logId} {
+      allow get: if isSignedIn() && isValidId(logId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdminEmail());
+      allow create: if isVerified() && isValidId(logId)
+        && isValidAuditLog(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // Admins Registry (server-managed only)
+    match /admins/{adminId} {
+      allow get: if isVerified() && isValidId(adminId) && isOwner(adminId);
+      allow list, create, update, delete: if false;
+    }
+
+    // Connection test doc (read-only ping)
+    match /test/connection {
+      allow get: if isSignedIn();
+      allow list, create, update, delete: if false;
+    }
+  }
+}

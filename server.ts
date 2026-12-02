@@ -1,0 +1,924 @@
+import 'dotenv/config';
+import crypto from 'node:crypto';
+import http from 'node:http';
+import path from 'node:path';
+import express, { type NextFunction, type Request, type Response } from 'express';
+import { WebSocketServer, WebSocket } from 'ws';
+import {
+  INITIAL_API_KEYS,
+  INITIAL_AUDIT_LOGS,
+  INITIAL_CHAT_MESSAGES,
+  INITIAL_DOMAINS,
+  INITIAL_EVENTS,
+  INITIAL_MESSAGES,
+  INITIAL_SHARED_DOCS,
+  INITIAL_SMART_RULES,
+  INITIAL_TASKS,
+} from './src/data/seedWorkspace.ts';
+import {
+  formatProblemDetails,
+  NotFoundError,
+  ValidationError,
+} from './src/lib/apiErrors.ts';
+import { extractBearerToken, signWorkspaceToken, verifyWorkspaceToken, type WorkspaceJwtPayload } from './src/lib/jwt.ts';
+import {
+  applySmartFiltersToMailbox,
+  classifyMessage,
+  computeFolderCounts,
+  evaluateSmartFiltersForMessage,
+  filterMessages,
+} from './src/lib/smartFolders.ts';
+import { formatAuditLogsCsv, generateComplianceReport } from './src/lib/reporting.ts';
+import { OPENAPI_SPEC } from './src/server/openapi.ts';
+import type {
+  ApiKeyRecord,
+  AuditLogEntry,
+  CalendarEvent,
+  ChatMessage,
+  CustomDomainConfig,
+  EmailMessage,
+  MailFolder,
+  PresenceUser,
+  SharedDocument,
+  SmartFilterMatchField,
+  SmartFilterMatchMode,
+  SmartFolderRule,
+  SmartFolderType,
+  TaskPriority,
+  TaskStatus,
+  WorkspaceTask,
+} from './src/types/workspace.ts';
+
+interface AuthenticatedRequest extends Request {
+  requestId: string;
+  authUser?: WorkspaceJwtPayload;
+}
+
+const PORT = Number(process.env.PORT || 3000);
+const IS_PROD = process.env.NODE_ENV === 'production';
+
+// Server-authoritative state (persisted in Firestore on client when signed in; backed by server state for REST & WebSockets)
+const store = {
+  messages: structuredClone(INITIAL_MESSAGES) as EmailMessage[],
+  smartRules: structuredClone(INITIAL_SMART_RULES) as SmartFolderRule[],
+  events: structuredClone(INITIAL_EVENTS) as CalendarEvent[],
+  tasks: structuredClone(INITIAL_TASKS) as WorkspaceTask[],
+  domains: structuredClone(INITIAL_DOMAINS) as CustomDomainConfig[],
+  apiKeys: structuredClone(INITIAL_API_KEYS) as ApiKeyRecord[],
+  auditLogs: structuredClone(INITIAL_AUDIT_LOGS) as AuditLogEntry[],
+  chatMessages: structuredClone(INITIAL_CHAT_MESSAGES) as ChatMessage[],
+  sharedDocs: structuredClone(INITIAL_SHARED_DOCS) as SharedDocument[],
+};
+
+function hashIp(ip: string | undefined): string {
+  const digest = crypto.createHash('sha256').update(ip || '127.0.0.1').digest('hex').slice(0, 8);
+  return `sha256:${digest}`;
+}
+
+function recordAudit(params: {
+  actorEmail: string;
+  action: string;
+  resource: string;
+  method: string;
+  status: 'success' | 'denied' | 'warning';
+  ip?: string;
+  requestId: string;
+}) {
+  const entry: AuditLogEntry = {
+    id: `aud-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+    timestamp: new Date().toISOString(),
+    actorEmail: params.actorEmail,
+    action: params.action,
+    resource: params.resource,
+    method: params.method,
+    status: params.status,
+    ipHash: hashIp(params.ip),
+    requestId: params.requestId,
+  };
+  store.auditLogs.unshift(entry);
+  if (store.auditLogs.length > 500) {
+    store.auditLogs.length = 500;
+  }
+}
+
+function sanitizeString(value: unknown, maxLen: number): string {
+  if (typeof value !== 'string') return '';
+  return value.trim().slice(0, maxLen);
+}
+
+async function startServer() {
+  const app = express();
+  app.disable('x-powered-by');
+  app.use(express.json({ limit: '1mb' }));
+
+  // Attach correlation request ID to every HTTP request
+  app.use((req: Request, res: Response, next: NextFunction) => {
+    const authReq = req as AuthenticatedRequest;
+    authReq.requestId = `req_${crypto.randomBytes(6).toString('hex')}`;
+    res.setHeader('X-Request-Id', authReq.requestId);
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    next();
+  });
+
+  // Public health probe (for Docker / Kubernetes liveness & readiness)
+  app.get('/api/v1/health', (_req, res) => {
+    res.json({
+      status: 'healthy',
+      service: 'webmailclient.ai',
+      version: '1.0.0',
+      timestamp: new Date().toISOString(),
+      websocketClients: wss.clients.size,
+    });
+  });
+
+  // Public OpenAPI 3.1 JSON Spec & Swagger Explorer HTML
+  app.get('/api/v1/openapi.json', (_req, res) => {
+    res.json(OPENAPI_SPEC);
+  });
+
+  app.get('/api/docs', (_req, res) => {
+    res.type('html').send(`<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>webmailclient.ai — OpenAPI 3.1 / Swagger Documentation</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; max-width: 960px; margin: 40px auto; padding: 0 24px; color: #0f172a; background: #fff; }
+    h1 { font-size: 24px; margin-bottom: 8px; }
+    p { color: #475569; }
+    pre { background: #f8fafc; border: 1px solid #e2e8f0; border-radius: 8px; padding: 16px; overflow: auto; font-size: 13px; }
+    a { color: #1d4ed8; }
+  </style>
+</head>
+<body>
+  <h1>webmailclient.ai OpenAPI 3.1 Specification</h1>
+  <p>Raw OpenAPI JSON: <a href="/api/v1/openapi.json">/api/v1/openapi.json</a> · Interactive API Explorer is available inside the <a href="/">webmailclient.ai API Portal</a>.</p>
+  <pre>${JSON.stringify(OPENAPI_SPEC, null, 2).replace(/</g, '&lt;')}</pre>
+</body>
+</html>`);
+  });
+
+  // Issue scoped HS256 JWT Bearer token
+  app.post('/api/v1/auth/token', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const email = sanitizeString(req.body?.email, 254) || 'michaelts259@gmail.com';
+      const name = sanitizeString(req.body?.name, 120) || 'Workspace Member';
+      if (!email.includes('@')) {
+        throw new ValidationError('A valid email address is required.', { email: 'Invalid email format' });
+      }
+      const allowedScopes = ['mail:read', 'mail:write', 'calendar:sync', 'tasks:write', 'domains:write', 'audit:read', 'reports:read'];
+      const requestedScopes = Array.isArray(req.body?.scopes)
+        ? req.body.scopes.filter((s: unknown) => typeof s === 'string' && allowedScopes.includes(s))
+        : allowedScopes;
+      const scopes = requestedScopes.length > 0 ? requestedScopes : allowedScopes;
+      const domain = email.split('@')[1] || 'webmailclient.ai';
+      const role = email.toLowerCase() === 'michaelts259@gmail.com' ? 'admin' : 'member';
+
+      const token = signWorkspaceToken({
+        sub: sanitizeString(req.body?.uid, 128) || `usr_${crypto.createHash('sha256').update(email).digest('hex').slice(0, 12)}`,
+        email,
+        name,
+        role,
+        scopes,
+        domain,
+      });
+
+      recordAudit({
+        actorEmail: email,
+        action: 'JWT_TOKEN_ISSUED',
+        resource: '/api/v1/auth/token',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({
+        tokenType: 'Bearer',
+        accessToken: token,
+        expiresIn: 3600,
+        scopes,
+        user: { email, name, role, domain },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // JWT Auth Middleware protecting all remaining /api/v1/* endpoints
+  const requireJwt = (req: Request, _res: Response, next: NextFunction) => {
+    const authReq = req as AuthenticatedRequest;
+    try {
+      const token = extractBearerToken(req.headers.authorization);
+      const claims = verifyWorkspaceToken(token);
+      authReq.authUser = claims;
+      next();
+    } catch (err) {
+      recordAudit({
+        actorEmail: 'unauthenticated',
+        action: 'JWT_VERIFICATION_FAILED',
+        resource: req.originalUrl,
+        method: req.method,
+        status: 'denied',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+      next(err);
+    }
+  };
+
+  // --- Protected RESTful /api/v1/* Endpoints ---
+
+  app.get('/api/v1/messages', requireJwt, (req: Request, res: Response) => {
+    const folder = typeof req.query.folder === 'string' ? (req.query.folder as MailFolder | 'all') : 'all';
+    const smartFolder = typeof req.query.smartFolder === 'string' ? (req.query.smartFolder as SmartFolderType | 'all') : 'all';
+    const searchQuery = typeof req.query.q === 'string' ? req.query.q : '';
+    const onlyUnread = req.query.unread === 'true';
+    const onlyEncrypted = req.query.encrypted === 'true';
+
+    const items = filterMessages(store.messages, {
+      folder,
+      smartFolder,
+      searchQuery,
+      onlyUnread,
+      onlyEncrypted,
+    });
+
+    res.json({
+      data: items,
+      total: items.length,
+      counts: computeFolderCounts(store.messages),
+    });
+  });
+
+  app.post('/api/v1/messages', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const actor = authReq.authUser!;
+      const recipientEmail = sanitizeString(req.body?.recipientEmail, 254);
+      const subject = sanitizeString(req.body?.subject, 240);
+      const body = sanitizeString(req.body?.body, 12000);
+
+      const fieldErrors: Record<string, string> = {};
+      if (!recipientEmail || !recipientEmail.includes('@')) fieldErrors.recipientEmail = 'Valid recipient email is required.';
+      if (!subject) fieldErrors.subject = 'Subject is required.';
+      if (!body) fieldErrors.body = 'Message body is required.';
+      if (Object.keys(fieldErrors).length > 0) {
+        throw new ValidationError('Message validation failed.', fieldErrors);
+      }
+
+      const isEncrypted = req.body?.isEncrypted !== false;
+      const folder: MailFolder =
+        req.body?.folder === 'drafts' || req.body?.folder === 'inbox' ? req.body.folder : 'sent';
+      const classification = classifyMessage({
+        subject,
+        body,
+        senderEmail: actor.email,
+        isEncrypted,
+      });
+
+      const nowIso = new Date().toISOString();
+      const message: EmailMessage = {
+        id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ownerId: actor.sub,
+        senderName: actor.name,
+        senderEmail: actor.email,
+        recipientEmail,
+        subject,
+        preview: body.replace(/\s+/g, ' ').slice(0, 140),
+        body,
+        encryptedPayload: sanitizeString(req.body?.encryptedPayload, 18000),
+        iv: sanitizeString(req.body?.iv, 64),
+        keyFingerprint: sanitizeString(req.body?.keyFingerprint, 96) || 'A4F8-92C1-7B03-E64D-19A2',
+        folder,
+        smartFolder: classification.smartFolder,
+        isEncrypted,
+        isRead: true,
+        isStarred: false,
+        priority: classification.priority,
+        domain: recipientEmail.split('@')[1] || actor.domain,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      let matchedRuleName: string | null = null;
+      if (folder !== 'drafts') {
+        const evaluated = evaluateSmartFiltersForMessage(message, store.smartRules);
+        if (evaluated.matchedRule) {
+          message.folder = evaluated.folder;
+          matchedRuleName = evaluated.matchedRule.name;
+        }
+      }
+
+      store.messages.unshift(message);
+      recordAudit({
+        actorEmail: actor.email,
+        action: matchedRuleName
+          ? 'MESSAGE_SMART_FILTER_ROUTED'
+          : isEncrypted
+          ? 'MESSAGE_ENCRYPTED_SENT'
+          : 'MESSAGE_SENT',
+        resource: `/api/v1/messages/${message.id}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({ data: message, matchedRule: matchedRuleName });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/v1/messages/:id', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const msg = store.messages.find((m) => m.id === req.params.id);
+      if (!msg) throw new NotFoundError('Message', req.params.id);
+
+      if (typeof req.body?.isRead === 'boolean') msg.isRead = req.body.isRead;
+      if (typeof req.body?.isStarred === 'boolean') msg.isStarred = req.body.isStarred;
+      if (['inbox', 'sent', 'drafts', 'archive', 'snoozed'].includes(req.body?.folder)) {
+        msg.folder = req.body.folder as MailFolder;
+      }
+      msg.updatedAt = new Date().toISOString();
+
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'MESSAGE_UPDATED',
+        resource: `/api/v1/messages/${msg.id}`,
+        method: 'PATCH',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({ data: msg });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/v1/messages/:id', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const idx = store.messages.findIndex((m) => m.id === req.params.id);
+      if (idx === -1) throw new NotFoundError('Message', req.params.id);
+
+      const [removed] = store.messages.splice(idx, 1);
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'MESSAGE_DELETED',
+        resource: `/api/v1/messages/${removed.id}`,
+        method: 'DELETE',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const VALID_MATCH_FIELDS: SmartFilterMatchField[] = ['keyword', 'sender', 'subject', 'domain', 'encryption'];
+  const VALID_MATCH_MODES: SmartFilterMatchMode[] = ['contains', 'exact', 'wildcard'];
+  const VALID_FOLDERS: MailFolder[] = ['inbox', 'sent', 'drafts', 'archive', 'snoozed'];
+
+  app.get('/api/v1/smart-folders', requireJwt, (_req, res) => {
+    res.json({ data: store.smartRules });
+  });
+
+  app.post('/api/v1/smart-folders', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const name = sanitizeString(req.body?.name, 64);
+      const matchField = req.body?.matchField;
+      const matchMode: SmartFilterMatchMode = VALID_MATCH_MODES.includes(req.body?.matchMode)
+        ? req.body.matchMode
+        : 'contains';
+      const matchValue = sanitizeString(req.body?.matchValue, 120);
+      const targetFolder: MailFolder = VALID_FOLDERS.includes(req.body?.targetFolder)
+        ? req.body.targetFolder
+        : 'archive';
+      const enabled = req.body?.enabled !== false;
+      const applyImmediately = req.body?.applyImmediately === true;
+
+      const fieldErrors: Record<string, string> = {};
+      if (!name) fieldErrors.name = 'Rule name is required.';
+      if (!matchValue) fieldErrors.matchValue = 'Pattern value is required.';
+      if (!VALID_MATCH_FIELDS.includes(matchField)) {
+        fieldErrors.matchField = 'Match field must be keyword, sender, subject, domain, or encryption.';
+      }
+      if (Object.keys(fieldErrors).length > 0) {
+        throw new ValidationError('Smart filter rule validation failed.', fieldErrors);
+      }
+
+      const rule: SmartFolderRule = {
+        id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name,
+        matchField,
+        matchMode,
+        matchValue,
+        targetFolder,
+        enabled,
+        createdAt: new Date().toISOString(),
+      };
+      store.smartRules.push(rule);
+
+      let movedCount = 0;
+      let movedIds: string[] = [];
+      if (applyImmediately && rule.enabled) {
+        const applied = applySmartFiltersToMailbox(store.messages, [rule]);
+        store.messages = applied.messages;
+        movedCount = applied.movedCount;
+        movedIds = applied.movedIds;
+      }
+
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: applyImmediately ? 'SMART_FILTER_CREATED_AND_APPLIED' : 'SMART_FOLDER_CREATED',
+        resource: `/api/v1/smart-folders/${rule.id}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({
+        data: rule,
+        movedCount,
+        movedIds,
+        messages: applyImmediately ? store.messages : undefined,
+        counts: applyImmediately ? computeFolderCounts(store.messages) : undefined,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/smart-folders/apply', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const ruleId = typeof req.body?.ruleId === 'string' ? req.body.ruleId.trim() : '';
+
+      let rulesToRun = store.smartRules;
+      if (ruleId) {
+        const target = store.smartRules.find((r) => r.id === ruleId);
+        if (!target) throw new NotFoundError('Smart filter rule', ruleId);
+        rulesToRun = [{ ...target, enabled: true }];
+      }
+
+      const applied = applySmartFiltersToMailbox(store.messages, rulesToRun);
+      store.messages = applied.messages;
+
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'SMART_FILTERS_APPLIED',
+        resource: ruleId ? `/api/v1/smart-folders/${ruleId}/apply` : '/api/v1/smart-folders/apply',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({
+        movedCount: applied.movedCount,
+        movedIds: applied.movedIds,
+        ruleMatches: applied.ruleMatches,
+        messages: store.messages,
+        counts: computeFolderCounts(store.messages),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/v1/smart-folders/:id', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const rule = store.smartRules.find((r) => r.id === req.params.id);
+      if (!rule) throw new NotFoundError('Smart filter rule', req.params.id);
+
+      if (typeof req.body?.name === 'string' && sanitizeString(req.body.name, 64)) {
+        rule.name = sanitizeString(req.body.name, 64);
+      }
+      if (VALID_MATCH_FIELDS.includes(req.body?.matchField)) {
+        rule.matchField = req.body.matchField;
+      }
+      if (VALID_MATCH_MODES.includes(req.body?.matchMode)) {
+        rule.matchMode = req.body.matchMode;
+      }
+      if (typeof req.body?.matchValue === 'string' && sanitizeString(req.body.matchValue, 120)) {
+        rule.matchValue = sanitizeString(req.body.matchValue, 120);
+      }
+      if (VALID_FOLDERS.includes(req.body?.targetFolder)) {
+        rule.targetFolder = req.body.targetFolder;
+      }
+      if (typeof req.body?.enabled === 'boolean') {
+        rule.enabled = req.body.enabled;
+      }
+
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'SMART_FOLDER_UPDATED',
+        resource: `/api/v1/smart-folders/${rule.id}`,
+        method: 'PATCH',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({ data: rule });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/v1/smart-folders/:id', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const idx = store.smartRules.findIndex((r) => r.id === req.params.id);
+      if (idx === -1) throw new NotFoundError('Smart filter rule', req.params.id);
+
+      const [removed] = store.smartRules.splice(idx, 1);
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'SMART_FOLDER_DELETED',
+        resource: `/api/v1/smart-folders/${removed.id}`,
+        method: 'DELETE',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/calendar/events', requireJwt, (_req, res) => {
+    res.json({ data: store.events });
+  });
+
+  app.post('/api/v1/calendar/events', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const title = sanitizeString(req.body?.title, 160);
+      const startIso = sanitizeString(req.body?.startIso, 40);
+      const endIso = sanitizeString(req.body?.endIso, 40);
+      if (!title || !startIso || !endIso) {
+        throw new ValidationError('Event title, startIso, and endIso are required.');
+      }
+      const evt: CalendarEvent = {
+        id: `evt-${Date.now()}`,
+        title,
+        startIso,
+        endIso,
+        timezone: sanitizeString(req.body?.timezone, 64) || 'UTC',
+        location: sanitizeString(req.body?.location, 160) || 'Encrypted Room',
+        attendees: Array.isArray(req.body?.attendees)
+          ? req.body.attendees.filter((a: unknown) => typeof a === 'string').slice(0, 20)
+          : [authReq.authUser!.email],
+        linkedMessageId: typeof req.body?.linkedMessageId === 'string' ? req.body.linkedMessageId : undefined,
+        isEncrypted: req.body?.isEncrypted !== false,
+      };
+      store.events.push(evt);
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'CALENDAR_EVENT_CREATED',
+        resource: `/api/v1/calendar/events/${evt.id}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+      res.status(201).json({ data: evt });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/tasks', requireJwt, (_req, res) => {
+    res.json({ data: store.tasks });
+  });
+
+  app.post('/api/v1/tasks', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const title = sanitizeString(req.body?.title, 160);
+      if (!title) throw new ValidationError('Task title is required.', { title: 'Cannot be empty' });
+      const priority: TaskPriority = ['high', 'medium', 'low'].includes(req.body?.priority)
+        ? req.body.priority
+        : 'medium';
+      const task: WorkspaceTask = {
+        id: `tsk-${Date.now()}`,
+        title,
+        status: 'todo',
+        priority,
+        dueDate: sanitizeString(req.body?.dueDate, 32) || new Date().toISOString().slice(0, 10),
+        assignee: sanitizeString(req.body?.assignee, 120) || authReq.authUser!.name,
+        linkedMessageId: typeof req.body?.linkedMessageId === 'string' ? req.body.linkedMessageId : undefined,
+        createdAt: new Date().toISOString(),
+      };
+      store.tasks.unshift(task);
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'TASK_CREATED',
+        resource: `/api/v1/tasks/${task.id}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+      res.status(201).json({ data: task });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.patch('/api/v1/tasks/:id', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const task = store.tasks.find((t) => t.id === req.params.id);
+      if (!task) throw new NotFoundError('Task', req.params.id);
+      if (['todo', 'in_progress', 'done', 'archived'].includes(req.body?.status)) {
+        task.status = req.body.status as TaskStatus;
+      }
+      if (['high', 'medium', 'low'].includes(req.body?.priority)) {
+        task.priority = req.body.priority as TaskPriority;
+      }
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'TASK_UPDATED',
+        resource: `/api/v1/tasks/${task.id}`,
+        method: 'PATCH',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+      res.json({ data: task });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/domains', requireJwt, (_req, res) => {
+    res.json({ data: store.domains });
+  });
+
+  app.post('/api/v1/domains', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const domain = sanitizeString(req.body?.domain, 120).toLowerCase();
+      if (!domain || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
+        throw new ValidationError('Provide a valid domain name (e.g., team.company.io).', { domain: 'Invalid hostname' });
+      }
+      const record: CustomDomainConfig = {
+        id: `dom-${Date.now()}`,
+        domain,
+        verified: false,
+        spfStatus: 'pending',
+        dkimStatus: 'pending',
+        dmarcStatus: 'pending',
+        e2eePolicy: req.body?.e2eePolicy === 'optional' ? 'optional' : 'enforce',
+        addedAt: new Date().toISOString(),
+      };
+      store.domains.push(record);
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'CUSTOM_DOMAIN_ADDED',
+        resource: `/api/v1/domains/${record.domain}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+      res.status(201).json({ data: record });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/api-keys', requireJwt, (_req, res) => {
+    res.json({ data: store.apiKeys });
+  });
+
+  app.post('/api/v1/api-keys', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const name = sanitizeString(req.body?.name, 80);
+      if (!name) throw new ValidationError('API key name is required.');
+      const rawSecret = `wmc_live_${crypto.randomBytes(18).toString('hex')}`;
+      const record: ApiKeyRecord = {
+        id: `key-${Date.now()}`,
+        name,
+        prefix: rawSecret.slice(0, 13),
+        scopes: Array.isArray(req.body?.scopes) ? req.body.scopes.slice(0, 8) : ['mail:read', 'audit:read'],
+        createdAt: new Date().toISOString(),
+        lastUsedAt: 'Just created',
+      };
+      store.apiKeys.unshift(record);
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'API_KEY_PROVISIONED',
+        resource: `/api/v1/api-keys/${record.id}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+      res.status(201).json({ data: record, secretOnce: rawSecret });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/reports/compliance', requireJwt, (req: Request, res: Response) => {
+    const authReq = req as AuthenticatedRequest;
+    const summary = generateComplianceReport({
+      messages: store.messages,
+      tasks: store.tasks,
+      events: store.events,
+      auditLogs: store.auditLogs,
+    });
+    recordAudit({
+      actorEmail: authReq.authUser!.email,
+      action: 'COMPLIANCE_REPORT_GENERATED',
+      resource: '/api/v1/reports/compliance',
+      method: 'GET',
+      status: 'success',
+      ip: req.ip,
+      requestId: authReq.requestId,
+    });
+    res.json({ data: summary });
+  });
+
+  app.get('/api/v1/audit-logs', requireJwt, (req: Request, res: Response) => {
+    if (req.query.format === 'csv') {
+      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+      res.setHeader('Content-Disposition', 'attachment; filename="webmailclient-audit-logs.csv"');
+      res.send(formatAuditLogsCsv(store.auditLogs));
+      return;
+    }
+    res.json({ data: store.auditLogs, total: store.auditLogs.length });
+  });
+
+  // Centralized RFC-7807 API Error Handler
+  app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
+    const authReq = req as AuthenticatedRequest;
+    const problem = formatProblemDetails(err, authReq.requestId || 'req_unknown');
+    if (problem.status >= 500) {
+      console.error(`[API Error ${problem.requestId}]`, err);
+    }
+    res.status(problem.status).type('application/problem+json').json(problem);
+  });
+
+  // Mount Vite middleware in dev or static dist in production
+  if (!IS_PROD) {
+    const { createServer: createViteServer } = await import('vite');
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
+    app.use(vite.middlewares);
+  } else {
+    const distPath = path.resolve(process.cwd(), 'dist');
+    app.use(express.static(distPath));
+    app.get('*', (_req, res) => {
+      res.sendFile(path.join(distPath, 'index.html'));
+    });
+  }
+
+  // Create HTTP server & attach WebSocket Server on the same port (3000)
+  const server = http.createServer(app);
+  const wss = new WebSocketServer({ server, path: '/ws' });
+  const connectedPresence = new Map<WebSocket, PresenceUser>();
+
+  function broadcast(payload: unknown) {
+    const encoded = JSON.stringify(payload);
+    for (const client of wss.clients) {
+      if (client.readyState === WebSocket.OPEN) {
+        client.send(encoded);
+      }
+    }
+  }
+
+  function broadcastPresence() {
+    const users = Array.from(connectedPresence.values());
+    broadcast({ type: 'presence:update', users });
+  }
+
+  wss.on('connection', (ws) => {
+    const guestId = `peer_${crypto.randomBytes(4).toString('hex')}`;
+    connectedPresence.set(ws, {
+      id: guestId,
+      name: 'Workspace Member',
+      email: 'michaelts259@gmail.com',
+      timezone: 'UTC',
+      activeRoom: 'security-ops',
+    });
+
+    // Initial full state synchronization
+    ws.send(
+      JSON.stringify({
+        type: 'collab:init',
+        chatMessages: store.chatMessages,
+        sharedDocs: store.sharedDocs,
+        presence: Array.from(connectedPresence.values()),
+      })
+    );
+    broadcastPresence();
+
+    ws.on('message', (raw) => {
+      try {
+        const msg = JSON.parse(raw.toString());
+        if (!msg || typeof msg.type !== 'string') return;
+
+        if (msg.type === 'presence:identify') {
+          const current = connectedPresence.get(ws);
+          if (current) {
+            current.name = sanitizeString(msg.name, 80) || current.name;
+            current.email = sanitizeString(msg.email, 160) || current.email;
+            current.timezone = sanitizeString(msg.timezone, 64) || current.timezone;
+            current.activeRoom = sanitizeString(msg.activeRoom, 40) || current.activeRoom;
+            broadcastPresence();
+          }
+          return;
+        }
+
+        if (msg.type === 'chat:send') {
+          const id = sanitizeString(msg.id, 64) || `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+          // Idempotent create guard
+          if (store.chatMessages.some((c) => c.id === id)) return;
+
+          const text = sanitizeString(msg.text, 2000);
+          const room = sanitizeString(msg.room, 40) || 'security-ops';
+          if (!text) return;
+
+          const peer = connectedPresence.get(ws);
+          const chatItem: ChatMessage = {
+            id,
+            room,
+            senderName: sanitizeString(msg.senderName, 80) || peer?.name || 'Workspace Member',
+            senderEmail: sanitizeString(msg.senderEmail, 160) || peer?.email || 'michaelts259@gmail.com',
+            text,
+            encrypted: msg.encrypted !== false,
+            timestamp: new Date().toISOString(),
+          };
+          store.chatMessages.push(chatItem);
+          if (store.chatMessages.length > 200) store.chatMessages.shift();
+
+          broadcast({ type: 'chat:created', message: chatItem });
+          return;
+        }
+
+        if (msg.type === 'doc:update') {
+          const docId = sanitizeString(msg.docId, 64) || 'doc-1';
+          const content = sanitizeString(msg.content, 20000);
+          const target = store.sharedDocs.find((d) => d.id === docId);
+          if (!target) return;
+
+          const peer = connectedPresence.get(ws);
+          target.content = content;
+          target.updatedBy = sanitizeString(msg.updatedBy, 80) || peer?.name || 'Workspace Member';
+          target.updatedAt = new Date().toISOString();
+          target.version += 1;
+
+          broadcast({ type: 'doc:updated', document: target });
+        }
+      } catch {
+        // Ignore malformed client frames
+      }
+    });
+
+    ws.on('close', () => {
+      connectedPresence.delete(ws);
+      broadcastPresence();
+    });
+  });
+
+  server.listen(PORT, '0.0.0.0', () => {
+    console.log(`webmailclient.ai running on http://0.0.0.0:${PORT}`);
+  });
+
+  // Graceful shutdown for Cloud Run SIGTERM / SIGINT
+  const shutdown = () => {
+    wss.close();
+    server.close(() => {
+      process.exit(0);
+    });
+    setTimeout(() => process.exit(0), 8000).unref();
+  };
+  process.on('SIGTERM', shutdown);
+  process.on('SIGINT', shutdown);
+}
+
+startServer().catch((err) => {
+  console.error('Failed to start server:', err);
+  process.exit(1);
+});

@@ -1,0 +1,1173 @@
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
+import {
+  collection,
+  doc,
+  onSnapshot,
+  query,
+  serverTimestamp,
+  setDoc,
+  where,
+} from 'firebase/firestore';
+import {
+  INITIAL_API_KEYS,
+  INITIAL_AUDIT_LOGS,
+  INITIAL_CHAT_MESSAGES,
+  INITIAL_DOMAINS,
+  INITIAL_EVENTS,
+  INITIAL_MESSAGES,
+  INITIAL_SHARED_DOCS,
+  INITIAL_SMART_RULES,
+  INITIAL_STORAGE_CONNECTORS,
+  INITIAL_TASKS,
+} from '../data/seedWorkspace';
+import { encryptMessageBody } from '../lib/crypto';
+import { auth, db, googleProvider, handleFirestoreError, OperationType, testFirestoreConnection } from '../lib/firebase';
+import {
+  applySmartFiltersToMailbox,
+  classifyMessage,
+  computeFolderCounts,
+  evaluateSmartFiltersForMessage,
+} from '../lib/smartFolders';
+import { generateComplianceReport } from '../lib/reporting';
+import type {
+  ApiKeyRecord,
+  AuditLogEntry,
+  CalendarEvent,
+  ChatMessage,
+  CloudStorageConnector,
+  CustomDomainConfig,
+  DashboardWidgetsConfig,
+  EmailMessage,
+  MailFolder,
+  PresenceUser,
+  SharedDocument,
+  SmartFilterMatchMode,
+  SmartFolderRule,
+  SmartFolderType,
+  TaskPriority,
+  TaskStatus,
+  WorkspaceSection,
+  WorkspaceTask,
+} from '../types/workspace';
+
+const CACHE_KEY = 'webmailclient_offline_cache_v1';
+const OUTBOX_KEY = 'webmailclient_offline_outbox_v1';
+const PREFS_KEY = 'webmailclient_prefs_v1';
+const DEFAULT_VAULT_PASSPHRASE = 'webmailclient-team-vault-2026';
+
+interface StoredPrefs {
+  theme: 'light' | 'dark';
+  density: 'comfortable' | 'compact';
+  widgets: DashboardWidgetsConfig;
+}
+
+const DEFAULT_WIDGETS: DashboardWidgetsConfig = {
+  priorityInbox: true,
+  upcomingCalendar: true,
+  activeTasks: true,
+  encryptionCompliance: true,
+  cloudStorage: true,
+  automatedReports: true,
+};
+
+function loadStoredPrefs(): StoredPrefs {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<StoredPrefs>;
+      return {
+        theme: parsed.theme === 'dark' ? 'dark' : 'light',
+        density: parsed.density === 'compact' ? 'compact' : 'comfortable',
+        widgets: { ...DEFAULT_WIDGETS, ...(parsed.widgets ?? {}) },
+      };
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return { theme: 'light', density: 'comfortable', widgets: DEFAULT_WIDGETS };
+}
+
+function loadOfflineCache<T>(field: string, fallback: T): T {
+  try {
+    const raw = localStorage.getItem(CACHE_KEY);
+    if (!raw) return fallback;
+    const parsed = JSON.parse(raw) as Record<string, unknown>;
+    return (parsed[field] as T) ?? fallback;
+  } catch {
+    return fallback;
+  }
+}
+
+export function useWorkspace() {
+  const [prefs, setPrefs] = useState<StoredPrefs>(() => loadStoredPrefs());
+  const [section, setSection] = useState<WorkspaceSection>('mail');
+  const [activeFolder, setActiveFolder] = useState<MailFolder | 'all'>('inbox');
+  const [activeSmartFolder, setActiveSmartFolder] = useState<SmartFolderType | 'all'>('all');
+  const [activeCustomRuleId, setActiveCustomRuleId] = useState<string | null>(null);
+
+  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
+  const [authReady, setAuthReady] = useState(false);
+  const [authError, setAuthError] = useState<string | null>(null);
+
+  // JWT token kept strictly in React memory (never persisted to localStorage)
+  const [jwtToken, setJwtToken] = useState<string>('');
+  const [jwtIssuedAt, setJwtIssuedAt] = useState<string>('');
+
+  const [isOffline, setIsOffline] = useState(false);
+  const [offlineQueue, setOfflineQueue] = useState<EmailMessage[]>(() => {
+    try {
+      const raw = localStorage.getItem(OUTBOX_KEY);
+      return raw ? (JSON.parse(raw) as EmailMessage[]) : [];
+    } catch {
+      return [];
+    }
+  });
+
+  const [messages, setMessages] = useState<EmailMessage[]>(() =>
+    loadOfflineCache<EmailMessage[]>('messages', INITIAL_MESSAGES)
+  );
+  const [smartRules, setSmartRules] = useState<SmartFolderRule[]>(() => {
+    const loaded = loadOfflineCache<SmartFolderRule[]>('smartRules', INITIAL_SMART_RULES);
+    return loaded.map((rule) => ({
+      ...rule,
+      matchMode: rule.matchMode ?? 'contains',
+      targetFolder: rule.targetFolder ?? 'inbox',
+      enabled: rule.enabled !== false,
+    }));
+  });
+  const [events, setEvents] = useState<CalendarEvent[]>(() =>
+    loadOfflineCache<CalendarEvent[]>('events', INITIAL_EVENTS)
+  );
+  const [tasks, setTasks] = useState<WorkspaceTask[]>(() =>
+    loadOfflineCache<WorkspaceTask[]>('tasks', INITIAL_TASKS)
+  );
+  const [domains, setDomains] = useState<CustomDomainConfig[]>(INITIAL_DOMAINS);
+  const [storageConnectors, setStorageConnectors] = useState<CloudStorageConnector[]>(
+    INITIAL_STORAGE_CONNECTORS
+  );
+  const [apiKeys, setApiKeys] = useState<ApiKeyRecord[]>(INITIAL_API_KEYS);
+  const [auditLogs, setAuditLogs] = useState<AuditLogEntry[]>(INITIAL_AUDIT_LOGS);
+
+  // Real-time WebSocket collaboration state
+  const [wsConnected, setWsConnected] = useState(false);
+  const [chatMessages, setChatMessages] = useState<ChatMessage[]>(INITIAL_CHAT_MESSAGES);
+  const [sharedDocs, setSharedDocs] = useState<SharedDocument[]>(INITIAL_SHARED_DOCS);
+  const [presence, setPresence] = useState<PresenceUser[]>([]);
+  const wsRef = useRef<WebSocket | null>(null);
+  const isRemoteDocUpdateRef = useRef(false);
+
+  const [toastMessage, setToastMessage] = useState<string | null>(null);
+  const showToast = useCallback((msg: string) => {
+    setToastMessage(msg);
+    window.setTimeout(() => {
+      setToastMessage((prev) => (prev === msg ? null : prev));
+    }, 3400);
+  }, []);
+
+  const currentUserEmail = firebaseUser?.email || 'michaelts259@gmail.com';
+  const currentUserName = firebaseUser?.displayName || 'Michael Thomas';
+
+  // Apply Dark/Light theme class to <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    if (prefs.theme === 'dark') {
+      root.classList.add('dark');
+    } else {
+      root.classList.remove('dark');
+    }
+    try {
+      localStorage.setItem(PREFS_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore
+    }
+  }, [prefs]);
+
+  // Persist offline cache whenever core workspace collections update
+  useEffect(() => {
+    try {
+      localStorage.setItem(
+        CACHE_KEY,
+        JSON.stringify({ messages, smartRules, events, tasks })
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }, [messages, smartRules, events, tasks]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(OUTBOX_KEY, JSON.stringify(offlineQueue));
+    } catch {
+      // ignore
+    }
+  }, [offlineQueue]);
+
+  // Firebase Auth listener + initial connection validation
+  useEffect(() => {
+    void testFirestoreConnection();
+    const unsub = onAuthStateChanged(auth, (user) => {
+      setFirebaseUser(user);
+      setAuthReady(true);
+    });
+    return () => unsub();
+  }, []);
+
+  // Issue or refresh HS256 JWT token for /api/v1/* endpoints
+  const refreshJwtToken = useCallback(
+    async (email = currentUserEmail, name = currentUserName, uid?: string) => {
+      if (isOffline) return '';
+      try {
+        const res = await fetch('/api/v1/auth/token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, name, uid }),
+        });
+        if (!res.ok) return '';
+        const json = (await res.json()) as { accessToken: string };
+        setJwtToken(json.accessToken);
+        setJwtIssuedAt(new Date().toISOString());
+        return json.accessToken;
+      } catch {
+        return '';
+      }
+    },
+    [currentUserEmail, currentUserName, isOffline]
+  );
+
+  // Hydrate live REST API state once JWT is acquired
+  const hydrateFromApi = useCallback(
+    async (token: string) => {
+      if (!token || isOffline) return;
+      const headers = { Authorization: `Bearer ${token}` };
+      try {
+        const [msgRes, rulesRes, evtRes, tskRes, domRes, keyRes, audRes] = await Promise.all([
+          fetch('/api/v1/messages', { headers }),
+          fetch('/api/v1/smart-folders', { headers }),
+          fetch('/api/v1/calendar/events', { headers }),
+          fetch('/api/v1/tasks', { headers }),
+          fetch('/api/v1/domains', { headers }),
+          fetch('/api/v1/api-keys', { headers }),
+          fetch('/api/v1/audit-logs', { headers }),
+        ]);
+
+        if (msgRes.ok) {
+          const j = (await msgRes.json()) as { data: EmailMessage[] };
+          if (Array.isArray(j.data) && j.data.length > 0) setMessages(j.data);
+        }
+        if (rulesRes.ok) {
+          const j = (await rulesRes.json()) as { data: SmartFolderRule[] };
+          if (Array.isArray(j.data)) setSmartRules(j.data);
+        }
+        if (evtRes.ok) {
+          const j = (await evtRes.json()) as { data: CalendarEvent[] };
+          if (Array.isArray(j.data)) setEvents(j.data);
+        }
+        if (tskRes.ok) {
+          const j = (await tskRes.json()) as { data: WorkspaceTask[] };
+          if (Array.isArray(j.data)) setTasks(j.data);
+        }
+        if (domRes.ok) {
+          const j = (await domRes.json()) as { data: CustomDomainConfig[] };
+          if (Array.isArray(j.data)) setDomains(j.data);
+        }
+        if (keyRes.ok) {
+          const j = (await keyRes.json()) as { data: ApiKeyRecord[] };
+          if (Array.isArray(j.data)) setApiKeys(j.data);
+        }
+        if (audRes.ok) {
+          const j = (await audRes.json()) as { data: AuditLogEntry[] };
+          if (Array.isArray(j.data)) setAuditLogs(j.data);
+        }
+      } catch {
+        // Offline cache remains active
+      }
+    },
+    [isOffline]
+  );
+
+  useEffect(() => {
+    if (!authReady) return;
+    void refreshJwtToken(currentUserEmail, currentUserName, firebaseUser?.uid).then((token) => {
+      if (token) void hydrateFromApi(token);
+    });
+  }, [authReady, currentUserEmail, currentUserName, firebaseUser?.uid, refreshJwtToken, hydrateFromApi]);
+
+  // Firestore real-time sync when user is authenticated via Google Sign-In
+  useEffect(() => {
+    if (!authReady || !firebaseUser) return;
+    const uid = firebaseUser.uid;
+
+    const q = query(collection(db, 'messages'), where('ownerId', '==', uid));
+    const unsub = onSnapshot(
+      q,
+      (snap) => {
+        if (snap.empty) return;
+        const remoteMsgs: EmailMessage[] = snap.docs.map((d) => {
+          const data = d.data();
+          return {
+            id: d.id,
+            ownerId: String(data.ownerId || uid),
+            senderName: String(data.senderName || ''),
+            senderEmail: String(data.senderEmail || ''),
+            recipientEmail: String(data.recipientEmail || ''),
+            subject: String(data.subject || ''),
+            preview: String(data.preview || ''),
+            body: String(data.body || ''),
+            encryptedPayload: String(data.encryptedPayload || ''),
+            iv: String(data.iv || ''),
+            keyFingerprint: String(data.keyFingerprint || ''),
+            folder: (data.folder as MailFolder) || 'inbox',
+            smartFolder: (data.smartFolder as SmartFolderType) || 'general',
+            isEncrypted: Boolean(data.isEncrypted),
+            isRead: Boolean(data.isRead),
+            isStarred: Boolean(data.isStarred),
+            priority: (data.priority as EmailMessage['priority']) || 'normal',
+            domain: String(data.domain || 'webmailclient.ai'),
+            createdAt:
+              typeof data.createdAt?.toDate === 'function'
+                ? data.createdAt.toDate().toISOString()
+                : new Date().toISOString(),
+            updatedAt:
+              typeof data.updatedAt?.toDate === 'function'
+                ? data.updatedAt.toDate().toISOString()
+                : new Date().toISOString(),
+          };
+        });
+        setMessages((prev) => {
+          const existingIds = new Set(remoteMsgs.map((m) => m.id));
+          return [...remoteMsgs, ...prev.filter((m) => !existingIds.has(m.id))];
+        });
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'messages');
+      }
+    );
+
+    return () => unsub();
+  }, [authReady, firebaseUser]);
+
+  // Real-time WebSocket connection for live chat & shared document editing
+  useEffect(() => {
+    if (isOffline) {
+      wsRef.current?.close();
+      wsRef.current = null;
+      setWsConnected(false);
+      return;
+    }
+
+    let closedByUnmount = false;
+    let reconnectTimer: number | undefined;
+
+    const connect = () => {
+      const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:';
+      const socket = new WebSocket(`${protocol}//${window.location.host}/ws`);
+      wsRef.current = socket;
+
+      socket.onopen = () => {
+        setWsConnected(true);
+        socket.send(
+          JSON.stringify({
+            type: 'presence:identify',
+            name: currentUserName,
+            email: currentUserEmail,
+            timezone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
+            activeRoom: 'security-ops',
+          })
+        );
+      };
+
+      socket.onmessage = (event) => {
+        try {
+          const data = JSON.parse(String(event.data));
+          if (data.type === 'collab:init') {
+            if (Array.isArray(data.chatMessages)) setChatMessages(data.chatMessages);
+            if (Array.isArray(data.sharedDocs)) setSharedDocs(data.sharedDocs);
+            if (Array.isArray(data.presence)) setPresence(data.presence);
+          } else if (data.type === 'presence:update' && Array.isArray(data.users)) {
+            setPresence(data.users);
+          } else if (data.type === 'chat:created' && data.message) {
+            setChatMessages((prev) =>
+              prev.some((m) => m.id === data.message.id) ? prev : [...prev, data.message]
+            );
+          } else if (data.type === 'doc:updated' && data.document) {
+            isRemoteDocUpdateRef.current = true;
+            setSharedDocs((prev) =>
+              prev.map((d) => (d.id === data.document.id ? data.document : d))
+            );
+            window.setTimeout(() => {
+              isRemoteDocUpdateRef.current = false;
+            }, 0);
+          }
+        } catch {
+          // ignore invalid frame
+        }
+      };
+
+      socket.onclose = () => {
+        setWsConnected(false);
+        if (!closedByUnmount && !isOffline) {
+          reconnectTimer = window.setTimeout(connect, 2500);
+        }
+      };
+    };
+
+    connect();
+    return () => {
+      closedByUnmount = true;
+      if (reconnectTimer) window.clearTimeout(reconnectTimer);
+      wsRef.current?.close();
+    };
+  }, [isOffline, currentUserEmail, currentUserName]);
+
+  // Flush queued offline messages when returning online
+  const flushOfflineQueue = useCallback(
+    async (token: string) => {
+      if (!token || offlineQueue.length === 0) return;
+      const pending = [...offlineQueue];
+      const remaining: EmailMessage[] = [];
+      let syncedCount = 0;
+
+      for (const item of pending) {
+        try {
+          const res = await fetch('/api/v1/messages', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${token}`,
+            },
+            body: JSON.stringify({
+              recipientEmail: item.recipientEmail,
+              subject: item.subject,
+              body: item.body,
+              isEncrypted: item.isEncrypted,
+              encryptedPayload: item.encryptedPayload,
+              iv: item.iv,
+              keyFingerprint: item.keyFingerprint,
+              folder: item.folder,
+            }),
+          });
+          if (res.ok) {
+            syncedCount += 1;
+          } else {
+            remaining.push(item);
+          }
+        } catch {
+          remaining.push(item);
+        }
+      }
+
+      setOfflineQueue(remaining);
+      if (syncedCount > 0) {
+        setMessages((prev) => prev.map((m) => ({ ...m, queuedOffline: false })));
+        await hydrateFromApi(token);
+        showToast(`Synced ${syncedCount} offline queued message${syncedCount > 1 ? 's' : ''}.`);
+      }
+    },
+    [offlineQueue, hydrateFromApi, showToast]
+  );
+
+  const toggleOfflineMode = useCallback(async () => {
+    if (!isOffline) {
+      setIsOffline(true);
+      showToast('Offline mode enabled. Cached threads remain readable and outgoing mail will queue.');
+    } else {
+      setIsOffline(false);
+      const token = jwtToken || (await refreshJwtToken());
+      if (token) {
+        await flushOfflineQueue(token);
+      }
+      showToast('Back online. Workspace synchronized.');
+    }
+  }, [isOffline, jwtToken, refreshJwtToken, flushOfflineQueue, showToast]);
+
+  const handleGoogleSignIn = useCallback(async () => {
+    setAuthError(null);
+    try {
+      const result = await signInWithPopup(auth, googleProvider);
+      const user = result.user;
+      const profileRef = doc(db, 'users', user.uid);
+      try {
+        await setDoc(
+          profileRef,
+          {
+            uid: user.uid,
+            email: user.email || 'user@webmailclient.ai',
+            displayName: (user.displayName || 'Workspace User').slice(0, 120),
+            theme: prefs.theme,
+            density: prefs.density,
+            customDomain: 'webmailclient.ai',
+            publicKeyFingerprint: 'A4F8-92C1-7B03-E64D-19A2',
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          },
+          { merge: true }
+        );
+      } catch (err) {
+        handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+      }
+      showToast(`Signed in as ${user.email}`);
+    } catch (err) {
+      setAuthError(err instanceof Error ? err.message : 'Google Sign-In was cancelled.');
+    }
+  }, [prefs.density, prefs.theme, showToast]);
+
+  const handleSignOut = useCallback(async () => {
+    await signOut(auth);
+    showToast('Signed out of Firebase session.');
+  }, [showToast]);
+
+  const sendEmail = useCallback(
+    async (input: {
+      recipientEmail: string;
+      subject: string;
+      body: string;
+      isEncrypted: boolean;
+      passphrase?: string;
+      senderDomain?: string;
+      folder?: 'sent' | 'drafts';
+    }) => {
+      const folder = input.folder ?? 'sent';
+      let encryptedPayload = '';
+      let iv = '';
+      let keyFingerprint = '';
+
+      if (input.isEncrypted) {
+        const envelope = await encryptMessageBody(
+          input.body,
+          input.passphrase?.trim() || DEFAULT_VAULT_PASSPHRASE
+        );
+        encryptedPayload = envelope.ciphertext;
+        iv = envelope.iv;
+        keyFingerprint = envelope.keyFingerprint;
+      }
+
+      const senderEmail = input.senderDomain
+        ? `${currentUserName.toLowerCase().split(' ')[0]}@${input.senderDomain}`
+        : currentUserEmail;
+
+      const classification = classifyMessage({
+        subject: input.subject,
+        body: input.body,
+        senderEmail,
+        isEncrypted: input.isEncrypted,
+      });
+
+      const nowIso = new Date().toISOString();
+      const localMsg: EmailMessage = {
+        id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        ownerId: firebaseUser?.uid || 'demo-user',
+        senderName: currentUserName,
+        senderEmail,
+        recipientEmail: input.recipientEmail.trim(),
+        subject: input.subject.trim(),
+        preview: input.body.replace(/\s+/g, ' ').slice(0, 140),
+        body: input.body,
+        encryptedPayload,
+        iv,
+        keyFingerprint,
+        folder,
+        smartFolder: classification.smartFolder,
+        isEncrypted: input.isEncrypted,
+        isRead: true,
+        isStarred: false,
+        priority: classification.priority,
+        domain: input.recipientEmail.split('@')[1] || 'webmailclient.ai',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        queuedOffline: isOffline,
+      };
+
+      let routedRuleName: string | null = null;
+      if (folder !== 'drafts') {
+        const evaluated = evaluateSmartFiltersForMessage(localMsg, smartRules);
+        if (evaluated.matchedRule) {
+          localMsg.folder = evaluated.folder;
+          routedRuleName = evaluated.matchedRule.name;
+        }
+      }
+
+      setMessages((prev) => [localMsg, ...prev]);
+
+      if (isOffline) {
+        setOfflineQueue((prev) => [localMsg, ...prev]);
+        showToast('Saved to offline outbox. Will deliver automatically when reconnected.');
+        return localMsg;
+      }
+
+      // Sync to Express JWT API
+      if (jwtToken) {
+        try {
+          const res = await fetch('/api/v1/messages', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${jwtToken}`,
+            },
+            body: JSON.stringify({
+              recipientEmail: localMsg.recipientEmail,
+              subject: localMsg.subject,
+              body: localMsg.body,
+              isEncrypted: localMsg.isEncrypted,
+              encryptedPayload: localMsg.encryptedPayload,
+              iv: localMsg.iv,
+              keyFingerprint: localMsg.keyFingerprint,
+              folder,
+            }),
+          });
+          if (res.ok) {
+            const json = (await res.json()) as { data: EmailMessage };
+            setMessages((prev) => prev.map((m) => (m.id === localMsg.id ? json.data : m)));
+            void hydrateFromApi(jwtToken);
+          }
+        } catch {
+          // keep optimistic local state
+        }
+      }
+
+      // Also persist to Firestore if signed in
+      if (firebaseUser) {
+        const docId = localMsg.id.replace(/[^a-zA-Z0-9_-]/g, '_');
+        try {
+          await setDoc(doc(db, 'messages', docId), {
+            ownerId: firebaseUser.uid,
+            senderName: localMsg.senderName.slice(0, 120),
+            senderEmail: localMsg.senderEmail.slice(0, 254),
+            recipientEmail: localMsg.recipientEmail.slice(0, 254),
+            subject: localMsg.subject.slice(0, 240),
+            preview: localMsg.preview.slice(0, 300),
+            body: localMsg.body.slice(0, 12000),
+            encryptedPayload: localMsg.encryptedPayload.slice(0, 18000),
+            iv: localMsg.iv.slice(0, 64),
+            keyFingerprint: localMsg.keyFingerprint.slice(0, 96),
+            folder: localMsg.folder,
+            smartFolder: localMsg.smartFolder,
+            isEncrypted: localMsg.isEncrypted,
+            isRead: localMsg.isRead,
+            isStarred: localMsg.isStarred,
+            priority: localMsg.priority,
+            domain: localMsg.domain.slice(0, 120),
+            createdAt: serverTimestamp(),
+            updatedAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, `messages/${docId}`);
+        }
+      }
+
+      showToast(
+        routedRuleName
+          ? `Message routed to ${localMsg.folder} by Smart Filter "${routedRuleName}".`
+          : folder === 'drafts'
+          ? 'Encrypted draft saved.'
+          : input.isEncrypted
+          ? 'Encrypted message sealed with AES-256-GCM and sent.'
+          : 'Message sent.'
+      );
+      return localMsg;
+    },
+    [currentUserEmail, currentUserName, firebaseUser, hydrateFromApi, isOffline, jwtToken, showToast, smartRules]
+  );
+
+  const updateMessageState = useCallback(
+    async (id: string, patch: Partial<Pick<EmailMessage, 'isRead' | 'isStarred' | 'folder'>>) => {
+      setMessages((prev) =>
+        prev.map((m) => (m.id === id ? { ...m, ...patch, updatedAt: new Date().toISOString() } : m))
+      );
+      if (!isOffline && jwtToken) {
+        try {
+          await fetch(`/api/v1/messages/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${jwtToken}`,
+            },
+            body: JSON.stringify(patch),
+          });
+        } catch {
+          // optimistic retained
+        }
+      }
+    },
+    [isOffline, jwtToken]
+  );
+
+  const deleteMessage = useCallback(
+    async (id: string) => {
+      setMessages((prev) => prev.filter((m) => m.id !== id));
+      if (!isOffline && jwtToken) {
+        try {
+          await fetch(`/api/v1/messages/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${jwtToken}` },
+          });
+        } catch {
+          // optimistic retained
+        }
+      }
+      showToast('Message removed.');
+    },
+    [isOffline, jwtToken, showToast]
+  );
+
+  const createSmartRule = useCallback(
+    async (input: {
+      name: string;
+      matchField: SmartFolderRule['matchField'];
+      matchMode?: SmartFilterMatchMode;
+      matchValue: string;
+      targetFolder?: MailFolder;
+      enabled?: boolean;
+      applyImmediately?: boolean;
+    }) => {
+      const localRule: SmartFolderRule = {
+        id: `rule-${Date.now()}-${Math.random().toString(36).slice(2, 5)}`,
+        name: input.name.trim(),
+        matchField: input.matchField,
+        matchMode: input.matchMode ?? 'contains',
+        matchValue: input.matchValue.trim(),
+        targetFolder: input.targetFolder ?? 'archive',
+        enabled: input.enabled !== false,
+        createdAt: new Date().toISOString(),
+      };
+      const applyImmediately = input.applyImmediately === true;
+      setSmartRules((prev) => [...prev, localRule]);
+
+      let localMoved = 0;
+      if (applyImmediately && localRule.enabled) {
+        setMessages((prev) => {
+          const applied = applySmartFiltersToMailbox(prev, [localRule]);
+          localMoved = applied.movedCount;
+          return applied.messages;
+        });
+      }
+
+      if (!isOffline && jwtToken) {
+        try {
+          const res = await fetch('/api/v1/smart-folders', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtToken}` },
+            body: JSON.stringify({
+              name: localRule.name,
+              matchField: localRule.matchField,
+              matchMode: localRule.matchMode,
+              matchValue: localRule.matchValue,
+              targetFolder: localRule.targetFolder,
+              enabled: localRule.enabled,
+              applyImmediately,
+            }),
+          });
+          if (res.ok) {
+            const json = (await res.json()) as {
+              data: SmartFolderRule;
+              movedCount?: number;
+              messages?: EmailMessage[];
+            };
+            setSmartRules((prev) => prev.map((r) => (r.id === localRule.id ? json.data : r)));
+            if (Array.isArray(json.messages)) {
+              setMessages(json.messages);
+            }
+            if (typeof json.movedCount === 'number') {
+              localMoved = json.movedCount;
+            }
+          }
+        } catch {
+          // optimistic state retained
+        }
+      }
+
+      showToast(
+        applyImmediately && localMoved > 0
+          ? `Smart Filter "${localRule.name}" created and moved ${localMoved} ${localMoved === 1 ? 'thread' : 'threads'} to ${localRule.targetFolder}.`
+          : `Smart Filter "${localRule.name}" created.`
+      );
+    },
+    [isOffline, jwtToken, showToast]
+  );
+
+  const toggleSmartRule = useCallback(
+    async (id: string) => {
+      let nextEnabled = true;
+      let ruleName = '';
+      setSmartRules((prev) =>
+        prev.map((r) => {
+          if (r.id !== id) return r;
+          nextEnabled = !r.enabled;
+          ruleName = r.name;
+          return { ...r, enabled: nextEnabled };
+        })
+      );
+
+      if (!isOffline && jwtToken) {
+        try {
+          await fetch(`/api/v1/smart-folders/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtToken}` },
+            body: JSON.stringify({ enabled: nextEnabled }),
+          });
+        } catch {
+          // optimistic retained
+        }
+      }
+
+      showToast(nextEnabled ? `Activated rule "${ruleName}".` : `Paused rule "${ruleName}".`);
+    },
+    [isOffline, jwtToken, showToast]
+  );
+
+  const deleteSmartRule = useCallback(
+    async (id: string) => {
+      setSmartRules((prev) => prev.filter((r) => r.id !== id));
+      setActiveCustomRuleId((prev) => (prev === id ? null : prev));
+
+      if (!isOffline && jwtToken) {
+        try {
+          await fetch(`/api/v1/smart-folders/${encodeURIComponent(id)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${jwtToken}` },
+          });
+        } catch {
+          // optimistic retained
+        }
+      }
+
+      showToast('Smart Filter rule removed.');
+    },
+    [isOffline, jwtToken, showToast]
+  );
+
+  const applySmartFilters = useCallback(
+    async (ruleId?: string) => {
+      let movedCount = 0;
+      const rulesToRun = ruleId
+        ? smartRules
+            .filter((r) => r.id === ruleId)
+            .map((r) => ({ ...r, enabled: true }))
+        : smartRules;
+
+      setMessages((prev) => {
+        const applied = applySmartFiltersToMailbox(prev, rulesToRun);
+        movedCount = applied.movedCount;
+        return applied.messages;
+      });
+
+      if (!isOffline && jwtToken) {
+        try {
+          const res = await fetch('/api/v1/smart-folders/apply', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtToken}` },
+            body: JSON.stringify(ruleId ? { ruleId } : {}),
+          });
+          if (res.ok) {
+            const json = (await res.json()) as {
+              movedCount: number;
+              messages?: EmailMessage[];
+            };
+            if (Array.isArray(json.messages)) {
+              setMessages(json.messages);
+            }
+            movedCount = json.movedCount;
+          }
+        } catch {
+          // optimistic retained
+        }
+      }
+
+      showToast(
+        movedCount > 0
+          ? `Moved ${movedCount} ${movedCount === 1 ? 'thread' : 'threads'} using Smart Filters.`
+          : 'All matching threads are already in their target folders.'
+      );
+    },
+    [isOffline, jwtToken, showToast, smartRules]
+  );
+
+  const createTask = useCallback(
+    async (input: { title: string; priority: TaskPriority; dueDate: string; assignee: string; linkedMessageId?: string }) => {
+      const localTask: WorkspaceTask = {
+        id: `tsk-${Date.now()}`,
+        title: input.title.trim(),
+        status: 'todo',
+        priority: input.priority,
+        dueDate: input.dueDate,
+        assignee: input.assignee.trim() || currentUserName,
+        linkedMessageId: input.linkedMessageId,
+        createdAt: new Date().toISOString(),
+      };
+      setTasks((prev) => [localTask, ...prev]);
+      if (!isOffline && jwtToken) {
+        try {
+          const res = await fetch('/api/v1/tasks', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtToken}` },
+            body: JSON.stringify(input),
+          });
+          if (res.ok) {
+            const j = (await res.json()) as { data: WorkspaceTask };
+            setTasks((prev) => prev.map((t) => (t.id === localTask.id ? j.data : t)));
+          }
+        } catch {
+          // ignore
+        }
+      }
+      showToast(`Task "${localTask.title}" added.`);
+    },
+    [currentUserName, isOffline, jwtToken, showToast]
+  );
+
+  const updateTaskStatus = useCallback(
+    async (id: string, status: TaskStatus) => {
+      setTasks((prev) => prev.map((t) => (t.id === id ? { ...t, status } : t)));
+      if (!isOffline && jwtToken) {
+        try {
+          await fetch(`/api/v1/tasks/${encodeURIComponent(id)}`, {
+            method: 'PATCH',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtToken}` },
+            body: JSON.stringify({ status }),
+          });
+        } catch {
+          // ignore
+        }
+      }
+    },
+    [isOffline, jwtToken]
+  );
+
+  const createCalendarEvent = useCallback(
+    async (input: {
+      title: string;
+      startIso: string;
+      endIso: string;
+      timezone: string;
+      location: string;
+      attendees: string[];
+      linkedMessageId?: string;
+      isEncrypted: boolean;
+    }) => {
+      const localEvent: CalendarEvent = {
+        id: `evt-${Date.now()}`,
+        ...input,
+      };
+      setEvents((prev) => [...prev, localEvent]);
+      if (!isOffline && jwtToken) {
+        try {
+          const res = await fetch('/api/v1/calendar/events', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtToken}` },
+            body: JSON.stringify(input),
+          });
+          if (res.ok) {
+            const j = (await res.json()) as { data: CalendarEvent };
+            setEvents((prev) => prev.map((e) => (e.id === localEvent.id ? j.data : e)));
+          }
+        } catch {
+          // ignore
+        }
+      }
+      showToast(`Scheduled "${localEvent.title}".`);
+    },
+    [isOffline, jwtToken, showToast]
+  );
+
+  const addCustomDomain = useCallback(
+    async (domain: string, e2eePolicy: 'enforce' | 'optional') => {
+      const cleaned = domain.trim().toLowerCase();
+      if (!cleaned || !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(cleaned)) {
+        throw new Error('Enter a valid domain such as mail.company.io');
+      }
+      if (!isOffline && jwtToken) {
+        const res = await fetch('/api/v1/domains', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtToken}` },
+          body: JSON.stringify({ domain: cleaned, e2eePolicy }),
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { data: CustomDomainConfig };
+          setDomains((prev) => [...prev, j.data]);
+          void hydrateFromApi(jwtToken);
+          showToast(`Custom domain ${cleaned} registered.`);
+          return;
+        }
+      }
+      setDomains((prev) => [
+        ...prev,
+        {
+          id: `dom-${Date.now()}`,
+          domain: cleaned,
+          verified: false,
+          spfStatus: 'pending',
+          dkimStatus: 'pending',
+          dmarcStatus: 'pending',
+          e2eePolicy,
+          addedAt: new Date().toISOString(),
+        },
+      ]);
+      showToast(`Custom domain ${cleaned} added.`);
+    },
+    [hydrateFromApi, isOffline, jwtToken, showToast]
+  );
+
+  const createApiKey = useCallback(
+    async (name: string, scopes: string[]): Promise<string | null> => {
+      if (!isOffline && jwtToken) {
+        const res = await fetch('/api/v1/api-keys', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${jwtToken}` },
+          body: JSON.stringify({ name, scopes }),
+        });
+        if (res.ok) {
+          const j = (await res.json()) as { data: ApiKeyRecord; secretOnce: string };
+          setApiKeys((prev) => [j.data, ...prev]);
+          void hydrateFromApi(jwtToken);
+          showToast(`API key "${name}" provisioned.`);
+          return j.secretOnce;
+        }
+      }
+      return null;
+    },
+    [hydrateFromApi, isOffline, jwtToken, showToast]
+  );
+
+  const toggleStorageConnector = useCallback(
+    (id: string) => {
+      setStorageConnectors((prev) =>
+        prev.map((c) =>
+          c.id === id
+            ? {
+                ...c,
+                connected: !c.connected,
+                lastSynced: !c.connected ? 'Just now' : 'Disconnected',
+              }
+            : c
+        )
+      );
+      showToast('Cloud storage connector updated.');
+    },
+    [showToast]
+  );
+
+  // WebSocket actions
+  const sendChatMessage = useCallback(
+    (room: string, text: string, encrypted = true) => {
+      const trimmed = text.trim();
+      if (!trimmed) return;
+      const id = `chat-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      const msg: ChatMessage = {
+        id,
+        room,
+        senderName: currentUserName,
+        senderEmail: currentUserEmail,
+        text: trimmed,
+        encrypted,
+        timestamp: new Date().toISOString(),
+      };
+
+      setChatMessages((prev) => (prev.some((m) => m.id === id) ? prev : [...prev, msg]));
+
+      if (wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'chat:send',
+            id,
+            room,
+            text: trimmed,
+            senderName: currentUserName,
+            senderEmail: currentUserEmail,
+            encrypted,
+          })
+        );
+      }
+    },
+    [currentUserEmail, currentUserName]
+  );
+
+  const updateSharedDocument = useCallback(
+    (docId: string, content: string) => {
+      setSharedDocs((prev) =>
+        prev.map((d) =>
+          d.id === docId
+            ? { ...d, content, updatedBy: currentUserName, updatedAt: new Date().toISOString(), version: d.version + 1 }
+            : d
+        )
+      );
+
+      if (!isRemoteDocUpdateRef.current && wsRef.current && wsRef.current.readyState === WebSocket.OPEN) {
+        wsRef.current.send(
+          JSON.stringify({
+            type: 'doc:update',
+            docId,
+            content,
+            updatedBy: currentUserName,
+          })
+        );
+      }
+    },
+    [currentUserName]
+  );
+
+  const folderCounts = useMemo(() => computeFolderCounts(messages), [messages]);
+  const complianceReport = useMemo(
+    () => generateComplianceReport({ messages, tasks, events, auditLogs }),
+    [messages, tasks, events, auditLogs]
+  );
+
+  return {
+    prefs,
+    setTheme: (theme: 'light' | 'dark') => setPrefs((p) => ({ ...p, theme })),
+    setDensity: (density: 'comfortable' | 'compact') => setPrefs((p) => ({ ...p, density })),
+    toggleWidget: (key: keyof DashboardWidgetsConfig) =>
+      setPrefs((p) => ({ ...p, widgets: { ...p.widgets, [key]: !p.widgets[key] } })),
+    section,
+    setSection,
+    activeFolder,
+    setActiveFolder,
+    activeSmartFolder,
+    setActiveSmartFolder,
+    activeCustomRuleId,
+    setActiveCustomRuleId,
+    firebaseUser,
+    authReady,
+    authError,
+    currentUserEmail,
+    currentUserName,
+    handleGoogleSignIn,
+    handleSignOut,
+    jwtToken,
+    jwtIssuedAt,
+    refreshJwtToken,
+    hydrateFromApi,
+    isOffline,
+    offlineQueueCount: offlineQueue.length,
+    toggleOfflineMode,
+    messages,
+    smartRules,
+    events,
+    tasks,
+    domains,
+    storageConnectors,
+    apiKeys,
+    auditLogs,
+    folderCounts,
+    complianceReport,
+    wsConnected,
+    chatMessages,
+    sharedDocs,
+    presence,
+    sendEmail,
+    updateMessageState,
+    deleteMessage,
+    createSmartRule,
+    toggleSmartRule,
+    deleteSmartRule,
+    applySmartFilters,
+    createTask,
+    updateTaskStatus,
+    createCalendarEvent,
+    addCustomDomain,
+    createApiKey,
+    toggleStorageConnector,
+    sendChatMessage,
+    updateSharedDocument,
+    toastMessage,
+  };
+}
