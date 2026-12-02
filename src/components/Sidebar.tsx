@@ -13,6 +13,7 @@ import {
   LogIn,
   LogOut,
   Mail,
+  MailPlus,
   MessageSquare,
   Moon,
   PenSquare,
@@ -27,6 +28,7 @@ import {
 } from 'lucide-react';
 import type { FolderCounts } from '../lib/smartFolders';
 import type {
+  ConnectedMailbox,
   MailFolder,
   SmartFolderRule,
   SmartFolderType,
@@ -44,6 +46,8 @@ interface SidebarProps {
   onSelectCustomRule: (ruleId: string) => void;
   folderCounts: FolderCounts;
   smartRules: SmartFolderRule[];
+  connectedMailboxes: ConnectedMailbox[];
+  onOpenNylasModal: () => void;
   onCreateSmartRule: (rule: {
     name: string;
     matchField: SmartFolderRule['matchField'];
@@ -78,6 +82,8 @@ export function Sidebar({
   onSelectCustomRule,
   folderCounts,
   smartRules,
+  connectedMailboxes,
+  onOpenNylasModal,
   onCreateSmartRule,
   onOpenCompose,
   theme,
@@ -213,8 +219,23 @@ export function Sidebar({
 
         {/* Mailboxes */}
         <div className="space-y-1">
-          <div className="px-2.5 text-xs font-medium text-slate-500 dark:text-slate-400">
-            Mailboxes
+          <div className="flex items-center justify-between px-2.5">
+            <span className="text-xs font-medium text-slate-500 dark:text-slate-400">
+              Mailboxes
+            </span>
+            <button
+              type="button"
+              onClick={() => {
+                onOpenNylasModal();
+                onCloseMobile();
+              }}
+              aria-label="Add mailbox via Nylas"
+              title="Add mailbox via Nylas"
+              className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[11px] font-medium text-blue-700 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/50 rounded transition-colors"
+            >
+              <MailPlus className="w-3 h-3" />
+              Add
+            </button>
           </div>
           <div className="space-y-0.5">
             {mailboxItems.map((item) => {
@@ -251,6 +272,23 @@ export function Sidebar({
                 </button>
               );
             })}
+
+            {connectedMailboxes.map((mb) => (
+              <button
+                key={mb.grantId}
+                type="button"
+                onClick={() => {
+                  onOpenNylasModal();
+                  onCloseMobile();
+                }}
+                className="w-full flex items-center justify-between px-2.5 py-1 text-xs rounded-md text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/40 dark:hover:bg-slate-800/40 transition-colors"
+              >
+                <span className="truncate">{mb.email}</span>
+                <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 shrink-0">
+                  Nylas
+                </span>
+              </button>
+            ))}
           </div>
         </div>
 
@@ -432,28 +470,22 @@ export function Sidebar({
               {userEmail}
             </p>
             <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {isSignedIn ? 'Google Cloud Sync' : 'Local Encrypted Vault'}
+              {connectedMailboxes.length > 0
+                ? `Nylas (${connectedMailboxes.length} ${connectedMailboxes.length === 1 ? 'mailbox' : 'mailboxes'})`
+                : 'Nylas OAuth Login'}
             </p>
           </div>
-          {isSignedIn ? (
-            <button
-              type="button"
-              onClick={onSignOut}
-              aria-label="Sign out"
-              className="p-1.5 rounded-md text-slate-500 hover:text-slate-900 dark:text-slate-400 dark:hover:text-white"
-            >
-              <LogOut className="w-4 h-4" />
-            </button>
-          ) : (
-            <button
-              type="button"
-              onClick={onSignIn}
-              className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-            >
-              <LogIn className="w-3.5 h-3.5" />
-              Sign In
-            </button>
-          )}
+          <button
+            type="button"
+            onClick={() => {
+              onOpenNylasModal();
+              onCloseMobile();
+            }}
+            className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+          >
+            <LogIn className="w-3.5 h-3.5" />
+            {connectedMailboxes.length > 0 ? 'Mailboxes' : 'Nylas Sign In'}
+          </button>
         </div>
       </div>
     </div>

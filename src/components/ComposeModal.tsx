@@ -1,11 +1,13 @@
 import { useState } from 'react';
 import { Lock, Send, Unlock, X } from 'lucide-react';
-import type { CustomDomainConfig } from '../types/workspace';
+import type { ConnectedMailbox, CustomDomainConfig } from '../types/workspace';
 
 interface ComposeModalProps {
   open: boolean;
   onClose: () => void;
   domains: CustomDomainConfig[];
+  connectedMailboxes: ConnectedMailbox[];
+  activeMailboxGrantId: string | null;
   isOffline: boolean;
   onSend: (input: {
     recipientEmail: string;
@@ -14,15 +16,26 @@ interface ComposeModalProps {
     isEncrypted: boolean;
     passphrase?: string;
     senderDomain?: string;
+    grantId?: string;
     folder?: 'sent' | 'drafts';
   }) => Promise<unknown>;
 }
 
-export function ComposeModal({ open, onClose, domains, isOffline, onSend }: ComposeModalProps) {
+export function ComposeModal({
+  open,
+  onClose,
+  domains,
+  connectedMailboxes,
+  activeMailboxGrantId,
+  isOffline,
+  onSend,
+}: ComposeModalProps) {
   const [recipientEmail, setRecipientEmail] = useState('');
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
-  const [senderDomain, setSenderDomain] = useState(domains[0]?.domain || 'webmailclient.ai');
+  const [senderSelection, setSenderSelection] = useState(
+    activeMailboxGrantId ? `nylas:${activeMailboxGrantId}` : `domain:${domains[0]?.domain || 'webmailclient.ai'}`
+  );
   const [isEncrypted, setIsEncrypted] = useState(true);
   const [passphrase, setPassphrase] = useState('webmailclient-team-vault-2026');
   const [error, setError] = useState<string | null>(null);
@@ -47,6 +60,12 @@ export function ComposeModal({ open, onClose, domains, isOffline, onSend }: Comp
 
     setSubmitting(true);
     try {
+      const isNylasSender = senderSelection.startsWith('nylas:');
+      const grantId = isNylasSender ? senderSelection.slice('nylas:'.length) : undefined;
+      const senderDomain = isNylasSender
+        ? undefined
+        : senderSelection.replace(/^domain:/, '');
+
       await onSend({
         recipientEmail: recipientEmail.trim(),
         subject: subject.trim(),
@@ -54,6 +73,7 @@ export function ComposeModal({ open, onClose, domains, isOffline, onSend }: Comp
         isEncrypted,
         passphrase,
         senderDomain,
+        grantId,
         folder,
       });
       setRecipientEmail('');
@@ -117,14 +137,19 @@ export function ComposeModal({ open, onClose, domains, isOffline, onSend }: Comp
 
           <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
             <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
-              From Custom Domain
+              From Mailbox / Domain
               <select
-                value={senderDomain}
-                onChange={(e) => setSenderDomain(e.target.value)}
+                value={senderSelection}
+                onChange={(e) => setSenderSelection(e.target.value)}
                 className="mt-1 w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-slate-50 dark:bg-slate-900 text-slate-900 dark:text-slate-100"
               >
+                {connectedMailboxes.map((mb) => (
+                  <option key={mb.grantId} value={`nylas:${mb.grantId}`}>
+                    {mb.email} (Nylas · {mb.provider})
+                  </option>
+                ))}
                 {domains.map((d) => (
-                  <option key={d.id} value={d.domain}>
+                  <option key={d.id} value={`domain:${d.domain}`}>
                     @{d.domain} ({d.e2eePolicy === 'enforce' ? 'E2EE enforced' : 'Standard'})
                   </option>
                 ))}

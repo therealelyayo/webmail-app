@@ -16,11 +16,21 @@ import {
   INITIAL_TASKS,
 } from './src/data/seedWorkspace.ts';
 import {
+  ApiError,
   formatProblemDetails,
   NotFoundError,
   ValidationError,
 } from './src/lib/apiErrors.ts';
 import { extractBearerToken, signWorkspaceToken, verifyWorkspaceToken, type WorkspaceJwtPayload } from './src/lib/jwt.ts';
+import {
+  ALLOWED_NYLAS_PROVIDERS,
+  buildNylasAuthUrl,
+  formatNylasSendPayload,
+  getNylasCallbackUrl,
+  normalizeNylasMessage,
+  resolveNylasApiBase,
+  type NylasRawMessage,
+} from './src/lib/nylas.ts';
 import {
   applySmartFiltersToMailbox,
   classifyMessage,
@@ -35,9 +45,11 @@ import type {
   AuditLogEntry,
   CalendarEvent,
   ChatMessage,
+  ConnectedMailbox,
   CustomDomainConfig,
   EmailMessage,
   MailFolder,
+  NylasProvider,
   PresenceUser,
   SharedDocument,
   SmartFilterMatchField,
@@ -68,7 +80,71 @@ const store = {
   auditLogs: structuredClone(INITIAL_AUDIT_LOGS) as AuditLogEntry[],
   chatMessages: structuredClone(INITIAL_CHAT_MESSAGES) as ChatMessage[],
   sharedDocs: structuredClone(INITIAL_SHARED_DOCS) as SharedDocument[],
+  nylasMailboxes: [] as ConnectedMailbox[],
 };
+
+// Short-lived one-time OAuth CSRF state tokens (10-minute TTL)
+const pendingNylasStates = new Map<
+  string,
+  { redirectUri: string; provider: NylasProvider; createdAt: number }
+>();
+
+function pruneExpiredNylasStates() {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [key, entry] of pendingNylasStates.entries()) {
+    if (entry.createdAt < cutoff) {
+      pendingNylasStates.delete(key);
+    }
+  }
+}
+
+function getNylasConfig() {
+  const clientId = (process.env.NYLAS_CLIENT_ID || '').trim();
+  const apiKey = (process.env.NYLAS_API_KEY || '').trim();
+  const apiBase = resolveNylasApiBase(process.env.NYLAS_API_URI);
+  const vercelUrl =
+    (process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || '').trim();
+  const effectiveAppUrl =
+    (process.env.APP_URL || '').trim() || (vercelUrl ? `https://${vercelUrl}` : undefined);
+  const callbackUrl = getNylasCallbackUrl(effectiveAppUrl, PORT);
+  const configured = Boolean(
+    clientId &&
+      apiKey &&
+      clientId !== 'MY_NYLAS_CLIENT_ID' &&
+      apiKey !== 'MY_NYLAS_API_KEY'
+  );
+  return { clientId, apiKey, apiBase, callbackUrl, configured };
+}
+
+function renderOAuthPopupHtml(payload: Record<string, unknown>, messageText: string): string {
+  const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
+  const safeText = messageText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  return `<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <title>Nylas Authentication — webmailclient.ai</title>
+  <style>
+    body { font-family: system-ui, -apple-system, sans-serif; padding: 32px; color: #0f172a; background: #f8fafc; }
+    p { font-size: 14px; color: #334155; }
+  </style>
+</head>
+<body>
+  <p>${safeText}</p>
+  <script>
+    (function() {
+      var data = ${safeJson};
+      if (window.opener) {
+        window.opener.postMessage(data, '*');
+        window.close();
+      } else {
+        window.location.href = '/';
+      }
+    })();
+  </script>
+</body>
+</html>`;
+}
 
 function hashIp(ip: string | undefined): string {
   const digest = crypto.createHash('sha256').update(ip || '127.0.0.1').digest('hex').slice(0, 8);
@@ -106,7 +182,7 @@ function sanitizeString(value: unknown, maxLen: number): string {
   return value.trim().slice(0, maxLen);
 }
 
-async function startServer() {
+export function createApiApp(options?: { getWsClientCount?: () => number }) {
   const app = express();
   app.disable('x-powered-by');
   app.use(express.json({ limit: '1mb' }));
@@ -120,14 +196,14 @@ async function startServer() {
     next();
   });
 
-  // Public health probe (for Docker / Kubernetes liveness & readiness)
+  // Public health probe (for Docker / Kubernetes / Cloud Run / Vercel liveness & readiness)
   app.get('/api/v1/health', (_req, res) => {
     res.json({
       status: 'healthy',
       service: 'webmailclient.ai',
       version: '1.0.0',
       timestamp: new Date().toISOString(),
-      websocketClients: wss.clients.size,
+      websocketClients: options?.getWsClientCount ? options.getWsClientCount() : 0,
     });
   });
 
@@ -252,13 +328,14 @@ async function startServer() {
     });
   });
 
-  app.post('/api/v1/messages', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+  app.post('/api/v1/messages', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
       const actor = authReq.authUser!;
       const recipientEmail = sanitizeString(req.body?.recipientEmail, 254);
       const subject = sanitizeString(req.body?.subject, 240);
       const body = sanitizeString(req.body?.body, 12000);
+      const requestedGrantId = sanitizeString(req.body?.grantId, 128);
 
       const fieldErrors: Record<string, string> = {};
       if (!recipientEmail || !recipientEmail.includes('@')) fieldErrors.recipientEmail = 'Valid recipient email is required.';
@@ -271,10 +348,52 @@ async function startServer() {
       const isEncrypted = req.body?.isEncrypted !== false;
       const folder: MailFolder =
         req.body?.folder === 'drafts' || req.body?.folder === 'inbox' ? req.body.folder : 'sent';
+
+      let deliveredViaNylas = false;
+      let senderEmail = actor.email;
+      let senderName = actor.name;
+
+      if (requestedGrantId && folder !== 'drafts') {
+        const mailbox = store.nylasMailboxes.find((m) => m.grantId === requestedGrantId);
+        const nylasCfg = getNylasConfig();
+        if (mailbox && nylasCfg.configured) {
+          const sendPayload = formatNylasSendPayload({
+            recipientEmail,
+            subject,
+            body,
+            replyToEmail: mailbox.email,
+          });
+          const nylasRes = await fetch(
+            `${nylasCfg.apiBase}/v3/grants/${encodeURIComponent(mailbox.grantId)}/messages/send`,
+            {
+              method: 'POST',
+              headers: {
+                Authorization: `Bearer ${nylasCfg.apiKey}`,
+                'Content-Type': 'application/json',
+                Accept: 'application/json',
+              },
+              body: JSON.stringify(sendPayload),
+            }
+          );
+          if (!nylasRes.ok) {
+            const errBody = await nylasRes.text().catch(() => '');
+            throw new ApiError({
+              status: 502,
+              code: 'NYLAS_SEND_FAILED',
+              title: 'Nylas Delivery Failed',
+              detail: `Nylas rejected the outgoing message (${nylasRes.status}). ${errBody.slice(0, 180)}`,
+            });
+          }
+          deliveredViaNylas = true;
+          senderEmail = mailbox.email;
+          senderName = mailbox.name || actor.name;
+        }
+      }
+
       const classification = classifyMessage({
         subject,
         body,
-        senderEmail: actor.email,
+        senderEmail,
         isEncrypted,
       });
 
@@ -282,8 +401,8 @@ async function startServer() {
       const message: EmailMessage = {
         id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         ownerId: actor.sub,
-        senderName: actor.name,
-        senderEmail: actor.email,
+        senderName,
+        senderEmail,
         recipientEmail,
         subject,
         preview: body.replace(/\s+/g, ' ').slice(0, 140),
@@ -313,8 +432,10 @@ async function startServer() {
 
       store.messages.unshift(message);
       recordAudit({
-        actorEmail: actor.email,
-        action: matchedRuleName
+        actorEmail: senderEmail,
+        action: deliveredViaNylas
+          ? 'NYLAS_MESSAGE_SENT'
+          : matchedRuleName
           ? 'MESSAGE_SMART_FILTER_ROUTED'
           : isEncrypted
           ? 'MESSAGE_ENCRYPTED_SENT'
@@ -326,7 +447,7 @@ async function startServer() {
         requestId: authReq.requestId,
       });
 
-      res.status(201).json({ data: message, matchedRule: matchedRuleName });
+      res.status(201).json({ data: message, matchedRule: matchedRuleName, deliveredViaNylas });
     } catch (err) {
       next(err);
     }
@@ -758,6 +879,359 @@ async function startServer() {
     res.json({ data: summary });
   });
 
+  // --- Nylas v3 Hosted OAuth & Mailbox Integration Endpoints ---
+
+  app.get('/api/v1/nylas/status', (_req: Request, res: Response) => {
+    const cfg = getNylasConfig();
+    res.json({
+      configured: cfg.configured,
+      apiBase: cfg.apiBase,
+      callbackUrl: cfg.callbackUrl,
+      mailboxes: store.nylasMailboxes,
+    });
+  });
+
+  app.get('/api/v1/nylas/auth-url', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const cfg = getNylasConfig();
+      const rawProvider = typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : 'auto';
+      const provider: NylasProvider = (ALLOWED_NYLAS_PROVIDERS as readonly string[]).includes(rawProvider)
+        ? (rawProvider as NylasProvider)
+        : 'auto';
+      const loginHint = typeof req.query.loginHint === 'string' ? sanitizeString(req.query.loginHint, 254) : undefined;
+
+      if (!cfg.configured) {
+        throw new ApiError({
+          status: 503,
+          code: 'NYLAS_NOT_CONFIGURED',
+          title: 'Nylas Credentials Not Configured',
+          detail: `Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets and register ${cfg.callbackUrl} as an Authorized Redirect URI in the Nylas Dashboard.`,
+        });
+      }
+
+      pruneExpiredNylasStates();
+      const state = crypto.randomBytes(24).toString('hex');
+      pendingNylasStates.set(state, {
+        redirectUri: cfg.callbackUrl,
+        provider,
+        createdAt: Date.now(),
+      });
+
+      const url = buildNylasAuthUrl({
+        apiBase: cfg.apiBase,
+        clientId: cfg.clientId,
+        redirectUri: cfg.callbackUrl,
+        state,
+        provider,
+        loginHint,
+      });
+
+      recordAudit({
+        actorEmail: loginHint || 'anonymous',
+        action: 'NYLAS_AUTH_INITIATED',
+        resource: '/api/v1/nylas/auth-url',
+        method: 'GET',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({ url, state, callbackUrl: cfg.callbackUrl, provider });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  const handleNylasCallback = async (req: Request, res: Response) => {
+    const authReq = req as AuthenticatedRequest;
+    const cfg = getNylasConfig();
+    const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
+    const errorDesc = typeof req.query.error_description === 'string' ? req.query.error_description : '';
+    const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
+    const state = typeof req.query.state === 'string' ? req.query.state.trim() : '';
+
+    if (errorParam) {
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderOAuthPopupHtml(
+            { type: 'NYLAS_OAUTH_ERROR', error: errorDesc || errorParam },
+            'Nylas sign-in was cancelled or denied. You may close this window.'
+          )
+        );
+      return;
+    }
+
+    pruneExpiredNylasStates();
+    const savedState = state ? pendingNylasStates.get(state) : undefined;
+    if (!code || !savedState) {
+      recordAudit({
+        actorEmail: 'unauthenticated',
+        action: 'NYLAS_CALLBACK_STATE_INVALID',
+        resource: '/api/v1/nylas/callback',
+        method: 'GET',
+        status: 'denied',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+      res
+        .status(400)
+        .type('html')
+        .send(
+          renderOAuthPopupHtml(
+            { type: 'NYLAS_OAUTH_ERROR', error: 'Invalid or expired OAuth state parameter.' },
+            'Authentication session expired. Please close this window and try again.'
+          )
+        );
+      return;
+    }
+    pendingNylasStates.delete(state);
+
+    if (!cfg.configured) {
+      res
+        .status(503)
+        .type('html')
+        .send(
+          renderOAuthPopupHtml(
+            { type: 'NYLAS_OAUTH_ERROR', error: 'Nylas credentials are not configured on the server.' },
+            'Server Nylas configuration is incomplete.'
+          )
+        );
+      return;
+    }
+
+    try {
+      const tokenRes = await fetch(`${cfg.apiBase}/v3/connect/token`, {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          Accept: 'application/json',
+        },
+        body: JSON.stringify({
+          client_id: cfg.clientId,
+          client_secret: cfg.apiKey,
+          grant_type: 'authorization_code',
+          code,
+          redirect_uri: savedState.redirectUri,
+        }),
+      });
+
+      const tokenJson = (await tokenRes.json().catch(() => ({}))) as {
+        grant_id?: string;
+        email?: string;
+        provider?: string;
+        error?: string;
+        error_description?: string;
+      };
+
+      if (!tokenRes.ok || !tokenJson.grant_id) {
+        const msg = tokenJson.error_description || tokenJson.error || `Token exchange failed (${tokenRes.status})`;
+        recordAudit({
+          actorEmail: 'unauthenticated',
+          action: 'NYLAS_TOKEN_EXCHANGE_FAILED',
+          resource: '/api/v1/nylas/callback',
+          method: 'GET',
+          status: 'denied',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+        res
+          .status(400)
+          .type('html')
+          .send(
+            renderOAuthPopupHtml(
+              { type: 'NYLAS_OAUTH_ERROR', error: msg },
+              'Unable to complete Nylas sign-in. You may close this window.'
+            )
+          );
+        return;
+      }
+
+      const grantId = sanitizeString(tokenJson.grant_id, 128);
+      const email = sanitizeString(tokenJson.email, 254) || `grant-${grantId.slice(0, 6)}@nylas.connected`;
+      const provider = sanitizeString(tokenJson.provider, 40) || savedState.provider || 'nylas';
+      const displayName = email.split('@')[0].replace(/[._-]+/g, ' ').replace(/\b\w/g, (c) => c.toUpperCase());
+
+      const mailbox: ConnectedMailbox = {
+        grantId,
+        email,
+        provider,
+        name: displayName,
+        status: 'connected',
+        connectedAt: new Date().toISOString(),
+      };
+
+      const existingIdx = store.nylasMailboxes.findIndex((m) => m.grantId === grantId || m.email.toLowerCase() === email.toLowerCase());
+      if (existingIdx >= 0) {
+        store.nylasMailboxes[existingIdx] = mailbox;
+      } else {
+        store.nylasMailboxes.unshift(mailbox);
+      }
+
+      const domain = email.includes('@') ? email.split('@')[1] : 'webmailclient.ai';
+      const role = email.toLowerCase() === 'michaelts259@gmail.com' ? 'admin' : 'member';
+      const accessToken = signWorkspaceToken({
+        sub: `nylas_${grantId}`,
+        email,
+        name: displayName,
+        role,
+        scopes: ['mail:read', 'mail:write', 'calendar:sync', 'tasks:write', 'domains:write', 'audit:read', 'reports:read'],
+        domain,
+      });
+
+      recordAudit({
+        actorEmail: email,
+        action: 'NYLAS_MAILBOX_CONNECTED',
+        resource: `/api/v1/nylas/mailboxes/${grantId}`,
+        method: 'GET',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res
+        .status(200)
+        .type('html')
+        .send(
+          renderOAuthPopupHtml(
+            {
+              type: 'NYLAS_OAUTH_SUCCESS',
+              mailbox,
+              accessToken,
+              user: { email, name: displayName, role, domain },
+            },
+            `Connected ${email} via Nylas. This window will close automatically.`
+          )
+        );
+    } catch {
+      res
+        .status(502)
+        .type('html')
+        .send(
+          renderOAuthPopupHtml(
+            { type: 'NYLAS_OAUTH_ERROR', error: 'Network error communicating with Nylas.' },
+            'Network error while completing Nylas sign-in.'
+          )
+        );
+    }
+  };
+
+  // Register both with and without trailing slash per OAuth proxy rules
+  app.get(['/api/v1/nylas/callback', '/api/v1/nylas/callback/'], handleNylasCallback);
+
+  app.post('/api/v1/nylas/mailboxes/:grantId/sync', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const grantId = sanitizeString(req.params.grantId, 128);
+      if (!/^[a-zA-Z0-9_-]+$/.test(grantId)) {
+        throw new ValidationError('Invalid Nylas grant identifier.');
+      }
+
+      const mailbox = store.nylasMailboxes.find((m) => m.grantId === grantId);
+      if (!mailbox) {
+        throw new NotFoundError('Connected Nylas mailbox', grantId);
+      }
+
+      const cfg = getNylasConfig();
+      if (!cfg.configured) {
+        throw new ApiError({
+          status: 503,
+          code: 'NYLAS_NOT_CONFIGURED',
+          title: 'Nylas Credentials Not Configured',
+          detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets before syncing mailboxes.',
+        });
+      }
+
+      const nylasRes = await fetch(
+        `${cfg.apiBase}/v3/grants/${encodeURIComponent(grantId)}/messages?limit=25`,
+        {
+          headers: {
+            Authorization: `Bearer ${cfg.apiKey}`,
+            Accept: 'application/json',
+          },
+        }
+      );
+
+      if (!nylasRes.ok) {
+        mailbox.status = 'error';
+        throw new ApiError({
+          status: 502,
+          code: 'NYLAS_SYNC_FAILED',
+          title: 'Nylas Mailbox Sync Failed',
+          detail: `Nylas returned HTTP ${nylasRes.status} while fetching messages for ${mailbox.email}.`,
+        });
+      }
+
+      const payload = (await nylasRes.json()) as { data?: NylasRawMessage[] };
+      const rawMessages = Array.isArray(payload.data) ? payload.data : [];
+      const normalized = rawMessages.map((raw) =>
+        normalizeNylasMessage(raw, grantId, mailbox.email, authReq.authUser!.sub)
+      );
+
+      // Run active Smart Filter rules automatically over newly synced messages
+      const filtered = applySmartFiltersToMailbox(normalized, store.smartRules);
+
+      // Merge into workspace messages (deduplicated by message ID)
+      const incomingIds = new Set(filtered.messages.map((m) => m.id));
+      store.messages = [
+        ...filtered.messages,
+        ...store.messages.filter((m) => !incomingIds.has(m.id)),
+      ];
+
+      mailbox.status = 'connected';
+      mailbox.lastSyncedAt = new Date().toISOString();
+      mailbox.messageCount = normalized.length;
+
+      recordAudit({
+        actorEmail: mailbox.email,
+        action: 'NYLAS_MAILBOX_SYNCED',
+        resource: `/api/v1/nylas/mailboxes/${grantId}/sync`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({
+        syncedCount: normalized.length,
+        movedByRules: filtered.movedCount,
+        mailbox,
+        messages: store.messages,
+        counts: computeFolderCounts(store.messages),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/v1/nylas/mailboxes/:grantId', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const grantId = sanitizeString(req.params.grantId, 128);
+      const idx = store.nylasMailboxes.findIndex((m) => m.grantId === grantId);
+      if (idx === -1) {
+        throw new NotFoundError('Connected Nylas mailbox', grantId);
+      }
+
+      const [removed] = store.nylasMailboxes.splice(idx, 1);
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'NYLAS_MAILBOX_DISCONNECTED',
+        resource: `/api/v1/nylas/mailboxes/${removed.grantId}`,
+        method: 'DELETE',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/api/v1/audit-logs', requireJwt, (req: Request, res: Response) => {
     if (req.query.format === 'csv') {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -778,6 +1252,13 @@ async function startServer() {
     res.status(problem.status).type('application/problem+json').json(problem);
   });
 
+  return app;
+}
+
+async function startServer() {
+  let getWsClientCount = () => 0;
+  const app = createApiApp({ getWsClientCount: () => getWsClientCount() });
+
   // Mount Vite middleware in dev or static dist in production
   if (!IS_PROD) {
     const { createServer: createViteServer } = await import('vite');
@@ -797,6 +1278,7 @@ async function startServer() {
   // Create HTTP server & attach WebSocket Server on the same port (3000)
   const server = http.createServer(app);
   const wss = new WebSocketServer({ server, path: '/ws' });
+  getWsClientCount = () => wss.clients.size;
   const connectedPresence = new Map<WebSocket, PresenceUser>();
 
   function broadcast(payload: unknown) {
@@ -918,7 +1400,9 @@ async function startServer() {
   process.on('SIGINT', shutdown);
 }
 
-startServer().catch((err) => {
-  console.error('Failed to start server:', err);
-  process.exit(1);
-});
+if (!process.env.VERCEL) {
+  startServer().catch((err) => {
+    console.error('Failed to start server:', err);
+    process.exit(1);
+  });
+}

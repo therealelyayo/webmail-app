@@ -7,6 +7,7 @@ import { CollaborationView } from './components/CollaborationView';
 import { ComposeModal } from './components/ComposeModal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { MailWorkspace } from './components/MailWorkspace';
+import { NylasMailboxModal } from './components/NylasMailboxModal';
 import { OverviewDashboard } from './components/OverviewDashboard';
 import { Sidebar } from './components/Sidebar';
 import { useWorkspace } from './hooks/useWorkspace';
@@ -14,6 +15,7 @@ import { useWorkspace } from './hooks/useWorkspace';
 function WorkspaceShell() {
   const ws = useWorkspace();
   const [composeOpen, setComposeOpen] = useState(false);
+  const [nylasModalOpen, setNylasModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   const activeCustomRule =
@@ -42,6 +44,8 @@ function WorkspaceShell() {
         }}
         folderCounts={ws.folderCounts}
         smartRules={ws.smartRules}
+        connectedMailboxes={ws.connectedMailboxes}
+        onOpenNylasModal={() => setNylasModalOpen(true)}
         onCreateSmartRule={(rule) => void ws.createSmartRule(rule)}
         onOpenCompose={() => setComposeOpen(true)}
         theme={ws.prefs.theme}
@@ -207,8 +211,26 @@ function WorkspaceShell() {
         open={composeOpen}
         onClose={() => setComposeOpen(false)}
         domains={ws.domains}
+        connectedMailboxes={ws.connectedMailboxes}
+        activeMailboxGrantId={ws.activeMailboxGrantId}
         isOffline={ws.isOffline}
         onSend={ws.sendEmail}
+      />
+
+      <NylasMailboxModal
+        open={nylasModalOpen}
+        onClose={() => setNylasModalOpen(false)}
+        configured={ws.nylasConfigured}
+        apiBase={ws.nylasApiBase}
+        callbackUrl={ws.nylasCallbackUrl}
+        mailboxes={ws.connectedMailboxes}
+        activeMailboxGrantId={ws.activeMailboxGrantId}
+        loading={ws.nylasLoading}
+        error={ws.nylasError}
+        onConnect={ws.connectNylasMailbox}
+        onSyncMailbox={(grantId) => ws.syncNylasMailbox(grantId)}
+        onSelectMailbox={ws.setActiveMailboxGrantId}
+        onDisconnectMailbox={ws.disconnectNylasMailbox}
       />
 
       {ws.toastMessage && (

@@ -161,3 +161,23 @@ export interface ApiKeyRecord {
   createdAt: string;
   lastUsedAt: string;
 }
+
+export type NylasProvider = 'auto' | 'google' | 'microsoft' | 'imap' | 'icloud' | 'yahoo';
+
+export interface ConnectedMailbox {
+  grantId: string;
+  email: string;
+  provider: string;
+  name: string;
+  status: 'connected' | 'syncing' | 'error';
+  connectedAt: string;
+  lastSyncedAt?: string;
+  messageCount?: number;
+}
+
+export interface NylasStatusResponse {
+  configured: boolean;
+  apiBase: string;
+  callbackUrl: string;
+  mailboxes: ConnectedMailbox[];
+}

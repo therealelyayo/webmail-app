@@ -284,6 +284,59 @@ export const OPENAPI_SPEC = {
         responses: { '200': { description: 'Compliance summary JSON' } },
       },
     },
+    '/nylas/status': {
+      get: {
+        tags: ['Nylas Auth & Mailboxes'],
+        summary: 'Check Nylas v3 configuration status, OAuth callback URL, and connected mailboxes',
+        security: [],
+        responses: { '200': { description: 'Nylas configuration and connected mailboxes' } },
+      },
+    },
+    '/nylas/auth-url': {
+      get: {
+        tags: ['Nylas Auth & Mailboxes'],
+        summary: 'Generate a CSRF-protected Nylas v3 Hosted OAuth authorization URL for popup login & mailbox linking',
+        security: [],
+        parameters: [
+          { name: 'provider', in: 'query', schema: { type: 'string', enum: ['auto', 'google', 'microsoft', 'imap', 'icloud', 'yahoo'] } },
+          { name: 'loginHint', in: 'query', schema: { type: 'string', format: 'email' } },
+        ],
+        responses: {
+          '200': { description: 'Hosted OAuth authorization URL and state token' },
+          '503': { description: 'NYLAS_CLIENT_ID or NYLAS_API_KEY not configured on server' },
+        },
+      },
+    },
+    '/nylas/callback': {
+      get: {
+        tags: ['Nylas Auth & Mailboxes'],
+        summary: 'Nylas v3 OAuth redirect callback exchanging authorization code for a permanent Grant ID',
+        security: [],
+        responses: { '200': { description: 'Popup completion script posting connected mailbox & JWT to opener' } },
+      },
+    },
+    '/nylas/mailboxes/{grantId}/sync': {
+      post: {
+        tags: ['Nylas Auth & Mailboxes'],
+        summary: 'Synchronize live messages from a connected Nylas grant and evaluate active Smart Filters',
+        parameters: [{ name: 'grantId', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: {
+          '200': { description: 'Synced messages and updated mailbox folder counts' },
+          '404': { description: 'Connected mailbox grant not found' },
+        },
+      },
+    },
+    '/nylas/mailboxes/{grantId}': {
+      delete: {
+        tags: ['Nylas Auth & Mailboxes'],
+        summary: 'Disconnect a Nylas mailbox from the workspace',
+        parameters: [{ name: 'grantId', in: 'path', required: true, schema: { type: 'string' } }],
+        responses: {
+          '204': { description: 'Mailbox disconnected' },
+          '404': { description: 'Mailbox grant not found' },
+        },
+      },
+    },
     '/audit-logs': {
       get: {
         tags: ['Reporting & Audit'],

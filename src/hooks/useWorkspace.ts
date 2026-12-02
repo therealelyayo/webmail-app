@@ -36,10 +36,13 @@ import type {
   CalendarEvent,
   ChatMessage,
   CloudStorageConnector,
+  ConnectedMailbox,
   CustomDomainConfig,
   DashboardWidgetsConfig,
   EmailMessage,
   MailFolder,
+  NylasProvider,
+  NylasStatusResponse,
   PresenceUser,
   SharedDocument,
   SmartFilterMatchMode,
@@ -157,6 +160,14 @@ export function useWorkspace() {
   const wsRef = useRef<WebSocket | null>(null);
   const isRemoteDocUpdateRef = useRef(false);
 
+  const [nylasConfigured, setNylasConfigured] = useState(false);
+  const [nylasApiBase, setNylasApiBase] = useState('https://api.us.nylas.com');
+  const [nylasCallbackUrl, setNylasCallbackUrl] = useState('');
+  const [connectedMailboxes, setConnectedMailboxes] = useState<ConnectedMailbox[]>([]);
+  const [activeMailboxGrantId, setActiveMailboxGrantId] = useState<string | null>(null);
+  const [nylasLoading, setNylasLoading] = useState(false);
+  const [nylasError, setNylasError] = useState<string | null>(null);
+
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const showToast = useCallback((msg: string) => {
     setToastMessage(msg);
@@ -165,8 +176,13 @@ export function useWorkspace() {
     }, 3400);
   }, []);
 
-  const currentUserEmail = firebaseUser?.email || 'michaelts259@gmail.com';
-  const currentUserName = firebaseUser?.displayName || 'Michael Thomas';
+  const activeNylasMailbox = useMemo(
+    () => connectedMailboxes.find((m) => m.grantId === activeMailboxGrantId) ?? connectedMailboxes[0] ?? null,
+    [connectedMailboxes, activeMailboxGrantId]
+  );
+
+  const currentUserEmail = activeNylasMailbox?.email || firebaseUser?.email || 'michaelts259@gmail.com';
+  const currentUserName = activeNylasMailbox?.name || firebaseUser?.displayName || 'Michael Thomas';
 
   // Apply Dark/Light theme class to <html>
   useEffect(() => {
@@ -285,6 +301,32 @@ export function useWorkspace() {
     },
     [isOffline]
   );
+
+  const fetchNylasStatus = useCallback(async () => {
+    if (isOffline) return;
+    try {
+      const res = await fetch('/api/v1/nylas/status');
+      if (!res.ok) return;
+      const data = (await res.json()) as NylasStatusResponse;
+      setNylasConfigured(Boolean(data.configured));
+      setNylasApiBase(data.apiBase || 'https://api.us.nylas.com');
+      setNylasCallbackUrl(data.callbackUrl || `${window.location.origin}/api/v1/nylas/callback`);
+      if (Array.isArray(data.mailboxes)) {
+        setConnectedMailboxes(data.mailboxes);
+        setActiveMailboxGrantId((prev) =>
+          prev && data.mailboxes.some((m) => m.grantId === prev)
+            ? prev
+            : data.mailboxes[0]?.grantId ?? null
+        );
+      }
+    } catch {
+      // ignore offline
+    }
+  }, [isOffline]);
+
+  useEffect(() => {
+    void fetchNylasStatus();
+  }, [fetchNylasStatus]);
 
   useEffect(() => {
     if (!authReady) return;
@@ -517,6 +559,153 @@ export function useWorkspace() {
     showToast('Signed out of Firebase session.');
   }, [showToast]);
 
+  const syncNylasMailbox = useCallback(
+    async (grantId: string, tokenOverride?: string) => {
+      if (isOffline) {
+        showToast('Disable offline mode before syncing Nylas mailboxes.');
+        return;
+      }
+      const token = tokenOverride || jwtToken || (await refreshJwtToken());
+      if (!token) return;
+      setNylasError(null);
+      try {
+        const res = await fetch(`/api/v1/nylas/mailboxes/${encodeURIComponent(grantId)}/sync`, {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          syncedCount?: number;
+          movedByRules?: number;
+          mailbox?: ConnectedMailbox;
+          messages?: EmailMessage[];
+          detail?: string;
+        };
+        if (!res.ok) {
+          const errMsg = json.detail || 'Failed to synchronize Nylas mailbox.';
+          setNylasError(errMsg);
+          showToast(errMsg);
+          return;
+        }
+        if (Array.isArray(json.messages)) {
+          setMessages(json.messages);
+        }
+        if (json.mailbox) {
+          setConnectedMailboxes((prev) =>
+            prev.map((m) => (m.grantId === json.mailbox!.grantId ? json.mailbox! : m))
+          );
+        }
+        const count = json.syncedCount ?? 0;
+        showToast(
+          `Synced ${count} ${count === 1 ? 'message' : 'messages'} from ${json.mailbox?.email || 'Nylas'}.`
+        );
+      } catch {
+        setNylasError('Network error while syncing Nylas mailbox.');
+      }
+    },
+    [isOffline, jwtToken, refreshJwtToken, showToast]
+  );
+
+  const connectNylasMailbox = useCallback(
+    async (provider: NylasProvider, loginHint?: string) => {
+      setNylasError(null);
+      setNylasLoading(true);
+      try {
+        const params = new URLSearchParams({ provider });
+        if (loginHint) params.set('loginHint', loginHint);
+        const res = await fetch(`/api/v1/nylas/auth-url?${params.toString()}`);
+        const json = (await res.json().catch(() => ({}))) as {
+          url?: string;
+          detail?: string;
+        };
+        if (!res.ok || !json.url) {
+          setNylasError(
+            json.detail ||
+              'Configure NYLAS_CLIENT_ID and NYLAS_API_KEY in server secrets before connecting.'
+          );
+          return;
+        }
+
+        // Open Nylas Hosted OAuth URL directly in popup (never a container route)
+        const popup = window.open(
+          json.url,
+          'nylas_oauth_popup',
+          'width=600,height=720,noopener=no'
+        );
+        if (!popup) {
+          setNylasError('Popup was blocked by the browser. Allow popups for this site and click again.');
+        }
+      } catch {
+        setNylasError('Unable to reach the Nylas OAuth endpoint.');
+      } finally {
+        setNylasLoading(false);
+      }
+    },
+    []
+  );
+
+  const disconnectNylasMailbox = useCallback(
+    async (grantId: string) => {
+      setConnectedMailboxes((prev) => prev.filter((m) => m.grantId !== grantId));
+      setActiveMailboxGrantId((prev) => (prev === grantId ? null : prev));
+      if (!isOffline && jwtToken) {
+        try {
+          await fetch(`/api/v1/nylas/mailboxes/${encodeURIComponent(grantId)}`, {
+            method: 'DELETE',
+            headers: { Authorization: `Bearer ${jwtToken}` },
+          });
+        } catch {
+          // ignore
+        }
+      }
+      showToast('Disconnected Nylas mailbox.');
+    },
+    [isOffline, jwtToken, showToast]
+  );
+
+  // Listen for postMessage completion from the Nylas Hosted OAuth popup
+  useEffect(() => {
+    const handleOAuthMessage = (event: MessageEvent) => {
+      const origin = event.origin;
+      if (
+        origin !== window.location.origin &&
+        !origin.endsWith('.run.app') &&
+        !origin.includes('localhost')
+      ) {
+        return;
+      }
+      const data = event.data as {
+        type?: string;
+        mailbox?: ConnectedMailbox;
+        accessToken?: string;
+        error?: string;
+      } | null;
+      if (!data || typeof data !== 'object') return;
+
+      if (data.type === 'NYLAS_OAUTH_SUCCESS' && data.mailbox) {
+        const mb = data.mailbox;
+        setNylasError(null);
+        setConnectedMailboxes((prev) => [
+          mb,
+          ...prev.filter((item) => item.grantId !== mb.grantId && item.email !== mb.email),
+        ]);
+        setActiveMailboxGrantId(mb.grantId);
+        if (data.accessToken) {
+          setJwtToken(data.accessToken);
+          setJwtIssuedAt(new Date().toISOString());
+        }
+        showToast(`Signed in and connected ${mb.email} via Nylas.`);
+        void syncNylasMailbox(mb.grantId, data.accessToken);
+      } else if (data.type === 'NYLAS_OAUTH_ERROR') {
+        const msg = data.error || 'Nylas authentication did not complete.';
+        setNylasError(msg);
+        showToast(msg);
+      }
+    };
+
+    window.addEventListener('message', handleOAuthMessage);
+    return () => window.removeEventListener('message', handleOAuthMessage);
+  }, [showToast, syncNylasMailbox]);
+
   const sendEmail = useCallback(
     async (input: {
       recipientEmail: string;
@@ -525,6 +714,7 @@ export function useWorkspace() {
       isEncrypted: boolean;
       passphrase?: string;
       senderDomain?: string;
+      grantId?: string;
       folder?: 'sent' | 'drafts';
     }) => {
       const folder = input.folder ?? 'sent';
@@ -612,6 +802,7 @@ export function useWorkspace() {
               encryptedPayload: localMsg.encryptedPayload,
               iv: localMsg.iv,
               keyFingerprint: localMsg.keyFingerprint,
+              grantId: input.grantId || activeMailboxGrantId || undefined,
               folder,
             }),
           });
@@ -1132,6 +1323,17 @@ export function useWorkspace() {
     currentUserName,
     handleGoogleSignIn,
     handleSignOut,
+    nylasConfigured,
+    nylasApiBase,
+    nylasCallbackUrl,
+    connectedMailboxes,
+    activeMailboxGrantId,
+    setActiveMailboxGrantId,
+    nylasLoading,
+    nylasError,
+    connectNylasMailbox,
+    syncNylasMailbox,
+    disconnectNylasMailbox,
     jwtToken,
     jwtIssuedAt,
     refreshJwtToken,
