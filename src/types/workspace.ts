@@ -6,6 +6,9 @@ export type TaskPriority = 'high' | 'medium' | 'low';
 export type WorkspaceSection =
   | 'mail'
   | 'agents'
+  | 'assistant'
+  | 'documents'
+  | 'translate'
   | 'dashboard'
   | 'calendar'
   | 'collaboration'

@@ -106,6 +106,41 @@
         "createdAt": { "type": "string", "format": "date-time" }
       },
       "required": ["ownerId", "actorEmail", "action", "resource", "status", "createdAt"]
+    },
+    "AiChatSession": {
+      "title": "AiChatSession",
+      "description": "Persisted multi-turn Gemini assistant thread owned by a verified user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "title": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "rolePreset": { "type": "string", "enum": ["mail-copilot", "executive-brief", "compliance-analyst", "systems-architect"] },
+        "speedMode": { "type": "string", "enum": ["fast", "general", "deep"] },
+        "model": { "type": "string", "minLength": 1, "maxLength": 64 },
+        "messagesCount": { "type": "integer" },
+        "lastMessagePreview": { "type": "string", "maxLength": 300 },
+        "transcript": { "type": "array", "description": "Up to 40 conversation turns with role, text, and timestamp." },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "title", "rolePreset", "speedMode", "model", "messagesCount", "lastMessagePreview", "transcript", "createdAt", "updatedAt"]
+    },
+    "AnalyzedDocument": {
+      "title": "AnalyzedDocument",
+      "description": "Saved Gemini document analysis summary and key extractions owned by a verified user.",
+      "type": "object",
+      "properties": {
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "sizeBytes": { "type": "integer" },
+        "documentType": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 4000 },
+        "keyPoints": { "type": "array", "description": "Up to 10 extracted key points." },
+        "actionItems": { "type": "array", "description": "Up to 8 extracted action items." },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["ownerId", "fileName", "mimeType", "sizeBytes", "documentType", "summary", "keyPoints", "actionItems", "createdAt"]
     }
   },
   "firestore": {
@@ -132,6 +167,14 @@
     "/auditLogs/{logId}": {
       "schema": { "$ref": "#/entities/AuditLog" },
       "description": "Append-only security and compliance audit logs."
+    },
+    "/aiChats/{chatId}": {
+      "schema": { "$ref": "#/entities/AiChatSession" },
+      "description": "User-owned multi-turn Gemini chatbot threads persisted in Firestore."
+    },
+    "/analyzedDocs/{docId}": {
+      "schema": { "$ref": "#/entities/AnalyzedDocument" },
+      "description": "User-owned Gemini document analysis records persisted in Firestore."
     }
   }
 }

@@ -4,11 +4,13 @@ import {
   Bot,
   Calendar,
   Clock,
+  FileSearch,
   FileText,
   FolderPlus,
   Globe,
   Inbox,
   KeyRound,
+  Languages,
   Layers,
   LayoutDashboard,
   Lock,
@@ -70,6 +72,7 @@ interface SidebarProps {
   onSignIn: () => void;
   onSignOut: () => void;
   onOpenProductWebsite: () => void;
+  onOpenPortalPassword: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -99,6 +102,7 @@ export function Sidebar({
   onSignIn,
   onSignOut,
   onOpenProductWebsite,
+  onOpenPortalPassword,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -128,6 +132,9 @@ export function Sidebar({
   const navItems: { id: WorkspaceSection; label: string; icon: typeof Mail }[] = [
     { id: 'mail', label: 'Mail', icon: Mail },
     { id: 'agents', label: 'Agent Accounts', icon: Bot },
+    { id: 'assistant', label: 'Gemini Assistant', icon: Sparkles },
+    { id: 'documents', label: 'Doc Analyzer', icon: FileSearch },
+    { id: 'translate', label: 'Live Translator', icon: Languages },
     { id: 'dashboard', label: 'Overview', icon: LayoutDashboard },
     { id: 'calendar', label: 'Calendar & Tasks', icon: Calendar },
     { id: 'collaboration', label: 'Collaboration', icon: MessageSquare },
@@ -479,6 +486,18 @@ export function Sidebar({
           >
             <Globe className="w-3.5 h-3.5" />
           </button>
+          <button
+            type="button"
+            onClick={() => {
+              onOpenPortalPassword();
+              onCloseMobile();
+            }}
+            aria-label="Portal password settings and lock"
+            title="Portal password & lock"
+            className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+          >
+            <Lock className="w-3.5 h-3.5" />
+          </button>
         </div>
 
         <div className="flex items-center justify-between gap-2 pt-1">
@@ -486,23 +505,35 @@ export function Sidebar({
             <p className="text-xs font-medium text-slate-800 dark:text-slate-200 truncate">
               {userEmail}
             </p>
-            <p className="text-[11px] text-slate-500 dark:text-slate-400">
-              {connectedMailboxes.length > 0
-                ? `Nylas (${connectedMailboxes.length} ${connectedMailboxes.length === 1 ? 'mailbox' : 'mailboxes'})`
-                : 'Nylas OAuth Login'}
+            <p className="text-[11px] text-slate-500 dark:text-slate-400 truncate">
+              {isSignedIn ? 'Google · Firestore Synced' : 'Firebase Cloud Sync'}
             </p>
           </div>
-          <button
-            type="button"
-            onClick={() => {
-              onOpenNylasModal();
-              onCloseMobile();
-            }}
-            className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
-          >
-            <LogIn className="w-3.5 h-3.5" />
-            {connectedMailboxes.length > 0 ? 'Mailboxes' : 'Nylas Sign In'}
-          </button>
+          {isSignedIn ? (
+            <button
+              type="button"
+              onClick={() => {
+                onSignOut();
+                onCloseMobile();
+              }}
+              className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+            >
+              <LogOut className="w-3.5 h-3.5" />
+              Sign Out
+            </button>
+          ) : (
+            <button
+              type="button"
+              onClick={() => {
+                onSignIn();
+                onCloseMobile();
+              }}
+              className="flex items-center gap-1 px-2.5 py-1.5 text-xs font-medium rounded-md border border-blue-200 dark:border-blue-800 bg-blue-50/70 dark:bg-blue-950/40 text-blue-700 dark:text-blue-300 hover:bg-blue-100/70 dark:hover:bg-blue-900/40 whitespace-nowrap shrink-0"
+            >
+              <LogIn className="w-3.5 h-3.5" />
+              Google Sign In
+            </button>
+          )}
         </div>
       </div>
     </div>

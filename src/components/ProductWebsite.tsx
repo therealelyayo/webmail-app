@@ -1,6 +1,16 @@
 import { useState } from 'react';
-import { ArrowRight, Check, Copy, Moon, Sun } from 'lucide-react';
+import {
+  ArrowRight,
+  Check,
+  ChevronDown,
+  Copy,
+  Lock,
+  Moon,
+  Sun,
+} from 'lucide-react';
 import heroArtwork from '../assets/images/hero_webmailclient_architecture_1796380975177.jpg';
+import workspaceArtwork from '../assets/images/service_encrypted_workspace_1796386096970.jpg';
+import infraArtwork from '../assets/images/service_agent_infrastructure_1796386096984.jpg';
 import {
   buildDomainDnsRecords,
   DEFAULT_UPCLOUD_IP,
@@ -15,21 +25,232 @@ interface ProductWebsiteProps {
   onEnterPortal: (initialSection?: 'mail' | 'agents' | 'api') => void;
 }
 
+type FeatureTabId = 'inbox' | 'agents' | 'collab' | 'security';
+type BillingCycle = 'annual' | 'monthly';
+type PlanId = 'starter' | 'pro' | 'enterprise';
+
+interface FeatureModule {
+  id: FeatureTabId;
+  tabLabel: string;
+  heading: string;
+  summary: string;
+  bullets: string[];
+  portalRoute: 'mail' | 'agents' | 'api';
+  ctaLabel: string;
+  specLine: string;
+}
+
+const FEATURE_MODULES: FeatureModule[] = [
+  {
+    id: 'inbox',
+    tabLabel: 'Encrypted Inbox',
+    heading: 'Client-side AES-256-GCM webmail with automated Smart Filters',
+    summary:
+      'Every outgoing message is sealed inside the browser with Web Crypto AES-256-GCM before leaving your device. Teams inspect ciphertext, IVs, and SHA-256 key fingerprints directly inside the reader while custom Smart Filter rules route threads automatically by keyword, sender, domain, or wildcard.',
+    bullets: [
+      'Zero-knowledge browser sealing with PBKDF2-SHA256 key derivation and inline decryption',
+      'Automated Smart Folders for Priority, Encrypted Vault, Team Shared, and custom rules',
+      'Offline local cache with queued send buffer that flushes automatically when reconnected',
+      'One-click conversion from any email thread into a tracked workspace task or calendar event',
+    ],
+    portalRoute: 'mail',
+    ctaLabel: 'Open Mail Portal',
+    specLine: 'Web Crypto API · Custom Routing Rules · Offline Sync Queue',
+  },
+  {
+    id: 'agents',
+    tabLabel: 'Agent Accounts',
+    heading: 'Native Nylas v3 Agent Accounts alongside human OAuth mailboxes',
+    summary:
+      'Provision dedicated programmatic inboxes for support, operations, and AI workflows without OAuth consent screens. Manage every agent grant, monitor storage and inbox counts, sync live messages on demand, and switch sending identities directly from the compose bar.',
+    bullets: [
+      'Direct Nylas v3 custom grant creation and live grant directory sync',
+      'Unified inbox combining Gmail, Microsoft 365, IMAP, and dedicated Agent Accounts',
+      'Instant sender switching between personal mailboxes and verified agent addresses',
+      'Zero provider keys in the browser—all Nylas tokens remain strictly server-side',
+    ],
+    portalRoute: 'agents',
+    ctaLabel: 'Open Agent Console',
+    specLine: 'Nylas v3 Grants · Custom Agent Inboxes · Live Sync',
+  },
+  {
+    id: 'collab',
+    tabLabel: 'Team Collaboration',
+    heading: 'Shared briefs, real-time WebSocket chat, and time-zone calendar sync',
+    summary:
+      'Keep sensitive project coordination inside the same encrypted workspace as your inbox. Collaborate in encrypted team channels, co-edit live runbooks over WebSockets with live presence, and track linked deliverables on a unified task board.',
+    bullets: [
+      'Live WebSocket rooms and collaborative shared briefs synchronized across active teammates',
+      'Time-zone-aware calendar meetings linked directly back to originating email threads',
+      'Task board with priority triage, assignees, and terminal archive state protection',
+      'Customizable executive overview dashboard with compliance coverage metrics',
+    ],
+    portalRoute: 'mail',
+    ctaLabel: 'Explore Workspace',
+    specLine: 'WebSocket Presence · Shared Briefs · Linked Calendar & Tasks',
+  },
+  {
+    id: 'security',
+    tabLabel: 'Portal Lock & API',
+    heading: 'Password-gated dedicated portal with audited OpenAPI 3.1 REST endpoints',
+    summary:
+      'Each organization operates on its own password-protected portal domain with automatic Let’s Encrypt TLS 1.3 certificates, SPF/DKIM/DMARC verification tracking, scoped HS256 JWT tokens, and immutable CSV-exportable compliance audit logs.',
+    bullets: [
+      'Server-verified portal password gate backed by salted scrypt hashing and brute-force rate limiting',
+      'Automatic HTTPS certificate issuance and renewal via Caddy on your dedicated domain',
+      'Full OpenAPI 3.1 REST API with scoped JWT tokens, RFC-7807 error contracts, and API key provisioning',
+      'Immutable audit trail recording every login, message mutation, rule change, and domain update',
+    ],
+    portalRoute: 'api',
+    ctaLabel: 'Inspect API & Audit',
+    specLine: 'Salted scrypt Gate · TLS 1.3 + HSTS · OpenAPI 3.1 Audit Log',
+  },
+];
+
+interface PricingTier {
+  id: PlanId;
+  name: string;
+  tagline: string;
+  monthlyPrice: number;
+  annualPrice: number;
+  recommended?: boolean;
+  includes: string[];
+  ctaLabel: string;
+}
+
+const PRICING_TIERS: PricingTier[] = [
+  {
+    id: 'starter',
+    name: 'Starter',
+    tagline: 'For founders and independent operators running a private encrypted mailbox.',
+    monthlyPrice: 24,
+    annualPrice: 19,
+    includes: [
+      'Up to 3 team seats on portal.webmailclient.ai',
+      '2 Nylas v3 Agent Accounts + OAuth mailbox sync',
+      'Client-side AES-256-GCM encryption & Smart Filters',
+      'Password-protected portal access with rate limiting',
+      '1 custom domain with automatic Let’s Encrypt TLS',
+    ],
+    ctaLabel: 'Start with Starter',
+  },
+  {
+    id: 'pro',
+    name: 'Pro Team',
+    tagline: 'For growing teams unifying human mailboxes, AI agents, and audited APIs.',
+    monthlyPrice: 59,
+    annualPrice: 49,
+    recommended: true,
+    includes: [
+      'Up to 25 team seats with role-based access controls',
+      '15 Nylas v3 Agent Accounts & automated routing rules',
+      'Real-time WebSocket collaboration, calendar & tasks',
+      'Up to 5 custom domains with SPF/DKIM/DMARC tracking',
+      'Scoped HS256 JWT REST API & CSV compliance audit exports',
+    ],
+    ctaLabel: 'Provision Pro Team',
+  },
+  {
+    id: 'enterprise',
+    name: 'Dedicated Cloud',
+    tagline: 'Single-tenant UpCloud isolation, custom portal hostname, and SLA.',
+    monthlyPrice: 179,
+    annualPrice: 149,
+    includes: [
+      'Unlimited team seats on a dedicated UpCloud node',
+      'Unlimited Nylas Agent Accounts & priority sync throughput',
+      'Custom portal domain (portal.yourdomain.com) + auto TLS 1.3',
+      'Environment-managed portal password secret & SSO enforcement',
+      '99.95% uptime SLA with dedicated onboarding support',
+    ],
+    ctaLabel: 'Request Dedicated Node',
+  },
+];
+
+const CUSTOMER_OUTCOMES = [
+  {
+    metric: '100% client-sealed',
+    context: 'Zero plaintext stored for legal & board correspondence',
+    quote:
+      'We moved our M&A correspondence off shared generic inboxes onto a password-gated webmailclient.ai portal. Every sensitive thread is now sealed in the browser and auditable in CSV format in under a minute.',
+    author: 'Hannah Lindqvist',
+    role: 'General Counsel, Nordmark Advisory',
+  },
+  {
+    metric: '42% faster triage',
+    context: 'Automated Smart Filters + Nylas Agent Accounts in 30 days',
+    quote:
+      'Connecting our support agent inbox alongside engineering mailboxes eliminated manual forwarding. Custom keyword and domain rules sort incoming security reports before anyone opens their laptop.',
+    author: 'David Okafor',
+    role: 'Head of Security Operations, Kestrel Cloud',
+  },
+  {
+    metric: 'Under 10 minutes',
+    context: 'From DNS A-record update to live HTTPS portal deployment',
+    quote:
+      'Spinning up a dedicated UpCloud portal with automatic Let’s Encrypt SSL and a password lock gave our finance team an isolated mail workspace without hiring a full-time mail administrator.',
+    author: 'Elena Morales',
+    role: 'VP of Infrastructure, Veridian Freight',
+  },
+];
+
+const FAQ_ITEMS = [
+  {
+    q: 'How does the portal password protection work?',
+    a: 'Every deployment of portal.webmailclient.ai requires a server-verified password before any mailbox, agent grant, or workspace JWT token is released. Administrators can set the password via the PORTAL_ACCESS_PASSWORD environment secret or claim it once on first visit (stored exclusively as a salted scrypt hash) and lock or rotate it at any time.',
+  },
+  {
+    q: 'What is the difference between webmailclient.ai and portal.webmailclient.ai?',
+    a: 'webmailclient.ai is the public product and service website where teams evaluate capabilities, inspect security architecture, compare pricing, and request onboarding. portal.webmailclient.ai is the dedicated, password-protected application where authenticated users read encrypted mail, manage Nylas agent accounts, and access the REST API.',
+  },
+  {
+    q: 'Can we connect both existing Gmail / Microsoft 365 accounts and Nylas Agent Accounts?',
+    a: 'Yes. The portal supports Nylas v3 Hosted OAuth for human mailboxes as well as native Nylas custom grants for dedicated Agent Accounts (such as support@yourdomain.com or billing@yourdomain.com), all manageable inside one unified console.',
+  },
+  {
+    q: 'How does end-to-end encryption work inside the webmail portal?',
+    a: 'Messages are encrypted directly inside the browser using the Web Crypto API (AES-256-GCM with PBKDF2-SHA256 derived keys and unique per-message initialization vectors). Recipients verify SHA-256 key fingerprints and decrypt inline without exposing passphrases to the server.',
+  },
+  {
+    q: 'How are SSL certificates and custom domains handled?',
+    a: 'Dedicated UpCloud deployments run behind Caddy, which automatically provisions and renews Let’s Encrypt TLS 1.3 certificates with HSTS headers as soon as your DNS A records point to the server IP.',
+  },
+];
+
 export function ProductWebsite({
   theme,
   onToggleTheme,
   onEnterPortal,
 }: ProductWebsiteProps) {
   const [heroLoaded, setHeroLoaded] = useState(true);
+  const [workspaceImgLoaded, setWorkspaceImgLoaded] = useState(true);
+  const [infraImgLoaded, setInfraImgLoaded] = useState(true);
+  const [activeTab, setActiveTab] = useState<FeatureTabId>('inbox');
+  const [billingCycle, setBillingCycle] = useState<BillingCycle>('annual');
+  const [selectedPlan, setSelectedPlan] = useState<PlanId>('pro');
+  const [openFaqIndex, setOpenFaqIndex] = useState<number>(0);
+
   const [copiedValue, setCopiedValue] = useState<string | null>(null);
   const [contactEmail, setContactEmail] = useState('');
+  const [contactCompany, setContactCompany] = useState('');
   const [contactDomain, setContactDomain] = useState('');
+  const [contactSeats, setContactSeats] = useState('10');
+  const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
-  const [formSubmitted, setFormSubmitted] = useState(false);
+  const [submittedRecord, setSubmittedRecord] = useState<{
+    id: string;
+    email: string;
+    domain?: string;
+    plan: string;
+    billing: string;
+    seats: number;
+  } | null>(null);
 
   const dnsRecords = buildDomainDnsRecords(DEFAULT_UPCLOUD_IP);
   const onProdWebsite =
     typeof window !== 'undefined' && isProductionWebsiteHost(window.location.hostname);
+  const currentFeature =
+    FEATURE_MODULES.find((m) => m.id === activeTab) ?? FEATURE_MODULES[0];
 
   const handleOpenPortal = (section: 'mail' | 'agents' | 'api' = 'mail') => {
     if (onProdWebsite) {
@@ -37,6 +258,14 @@ export function ProductWebsite({
       return;
     }
     onEnterPortal(section);
+  };
+
+  const handleSelectPlan = (planId: PlanId) => {
+    setSelectedPlan(planId);
+    const el = document.getElementById('start');
+    if (el) {
+      el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    }
   };
 
   const handleCopy = async (value: string) => {
@@ -49,7 +278,7 @@ export function ProductWebsite({
     }
   };
 
-  const handleOnboardingSubmit = (e: React.FormEvent) => {
+  const handleOnboardingSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     const email = contactEmail.trim();
     const domain = contactDomain.trim().toLowerCase();
@@ -62,7 +291,41 @@ export function ProductWebsite({
       return;
     }
     setFormError(null);
-    setFormSubmitted(true);
+    setSubmitting(true);
+    try {
+      const res = await fetch('/api/v1/service-inquiries', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          email,
+          company: contactCompany.trim() || undefined,
+          domain: domain || undefined,
+          plan: selectedPlan,
+          billing: billingCycle,
+          seats: Number(contactSeats) || 5,
+        }),
+      });
+      const json = (await res.json().catch(() => ({}))) as {
+        data?: {
+          id: string;
+          email: string;
+          domain?: string;
+          plan: string;
+          billing: string;
+          seats: number;
+        };
+        detail?: string;
+      };
+      if (!res.ok || !json.data) {
+        setFormError(json.detail || 'Could not submit your provisioning request.');
+        return;
+      }
+      setSubmittedRecord(json.data);
+    } catch {
+      setFormError('Network error while submitting your request. Please try again.');
+    } finally {
+      setSubmitting(false);
+    }
   };
 
   return (
@@ -82,10 +345,22 @@ export function ProductWebsite({
             className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600 dark:text-slate-300"
           >
             <a
+              href="#product"
+              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Product
+            </a>
+            <a
               href="#capabilities"
               className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
               Capabilities
+            </a>
+            <a
+              href="#pricing"
+              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            >
+              Pricing
             </a>
             <a
               href="#security"
@@ -94,16 +369,10 @@ export function ProductWebsite({
               Security
             </a>
             <a
-              href="#domains"
+              href="#faq"
               className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
             >
-              Domains &amp; SSL
-            </a>
-            <a
-              href="#onboarding"
-              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
-            >
-              Custom Domain
+              FAQ
             </a>
           </nav>
 
@@ -120,23 +389,27 @@ export function ProductWebsite({
       </header>
 
       <main id="top" className="max-w-6xl mx-auto px-6">
-        {/* Hero Section — Balanced 2-Column Split */}
+        {/* 01. Proposition — Hero Section */}
         <section className="py-14 lg:py-20 space-y-10">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
             <div className="lg:col-span-6 flex flex-col justify-between space-y-8">
               <div className="space-y-5">
                 <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Zero-Knowledge Mail Workspace · {PORTAL_DOMAIN}
+                  Managed Encrypted Mail Service · Password-Protected Portal at {PORTAL_DOMAIN}
                 </p>
 
-                <h1 className="font-display font-bold tracking-tight text-slate-900 dark:text-white text-[clamp(2.25rem,4vw,3.4rem)] leading-[1.08] [text-wrap:balance]">
-                  Encrypted email, agent inboxes, and team workflows under one domain.
+                <h1 className="font-display font-bold tracking-tight text-slate-900 dark:text-white text-[clamp(2.25rem,4vw,3.45rem)] leading-[1.08] [text-wrap:balance]">
+                  Zero-knowledge webmail, agent inboxes, and team workflows delivered as a service.
                 </h1>
 
                 <p className="text-base text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
-                  Run client-side AES-256-GCM webmail, live Nylas v3 agent accounts, automated smart
-                  routing rules, and WebSocket collaboration on dedicated infrastructure with
-                  automatic HTTPS certificates.
+                  webmailclient.ai hosts and operates your private mail portal on{' '}
+                  <span className="font-mono text-sm text-slate-900 dark:text-slate-100">
+                    {PORTAL_DOMAIN}
+                  </span>
+                  . Combine browser-side AES-256-GCM encryption, live Nylas v3 Agent Accounts,
+                  automated Smart Filters, WebSocket collaboration, and password-gated portal
+                  access on dedicated cloud infrastructure.
                 </p>
               </div>
 
@@ -146,14 +419,15 @@ export function ProductWebsite({
                   onClick={() => handleOpenPortal('mail')}
                   className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0"
                 >
-                  <span>Launch {PORTAL_DOMAIN}</span>
+                  <Lock className="w-4 h-4" />
+                  <span>Access {PORTAL_DOMAIN}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
                 <a
-                  href="#domains"
+                  href="#pricing"
                   className="text-sm font-medium text-slate-700 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
                 >
-                  Inspect DNS &amp; SSL setup
+                  View Service Plans
                 </a>
               </div>
             </div>
@@ -174,7 +448,7 @@ export function ProductWebsite({
                       {PRODUCT_WEBSITE_DOMAIN}
                     </p>
                     <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
-                      Encrypted workspace portal at {PORTAL_DOMAIN}
+                      Password-protected mail portal at {PORTAL_DOMAIN}
                     </p>
                   </div>
                 )}
@@ -184,53 +458,163 @@ export function ProductWebsite({
 
           {/* Full-Width 4-Column Quantified Architecture Strip */}
           <div className="grid grid-cols-2 lg:grid-cols-4 border border-slate-200 dark:border-slate-800 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521]">
-            <div className="p-5 space-y-1">
-              <p className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+            <div className="p-4 sm:p-5 space-y-1 min-w-0">
+              <p className="font-mono text-base sm:text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
                 AES-256-GCM
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Browser-side Web Crypto message sealing
+                Client-side Web Crypto sealing before transmit
               </p>
             </div>
-            <div className="p-5 space-y-1">
-              <p className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
-                TLS 1.3 Auto
+            <div className="p-4 sm:p-5 space-y-1 min-w-0">
+              <p className="font-mono text-base sm:text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+                Password Gate
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                Let&apos;s Encrypt HTTPS via Caddy proxy
+                Salted scrypt portal lock with rate limiting
               </p>
             </div>
-            <div className="p-5 space-y-1">
-              <p className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+            <div className="p-4 sm:p-5 space-y-1 min-w-0">
+              <p className="font-mono text-base sm:text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
                 Nylas v3
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
                 Hosted OAuth &amp; native Agent Accounts
               </p>
             </div>
-            <div className="p-5 space-y-1">
-              <p className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
-                OpenAPI 3.1
+            <div className="p-4 sm:p-5 space-y-1 min-w-0">
+              <p className="font-mono text-base sm:text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+                TLS 1.3 Auto
               </p>
               <p className="text-xs text-slate-500 dark:text-slate-400">
-                HS256 JWT endpoints &amp; CSV audit logs
+                Let&apos;s Encrypt HTTPS + HSTS via Caddy
               </p>
             </div>
           </div>
         </section>
 
-        {/* Core Capabilities — Asymmetric Bento Grid */}
+        {/* 02. Interactive Full Product Description — Inside the Portal */}
+        <section
+          id="product"
+          className="py-16 border-t border-slate-200 dark:border-slate-800 space-y-8"
+        >
+          <div className="flex flex-col gap-5">
+            <div className="max-w-3xl space-y-2">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Full Product Description · Hosted at {PORTAL_DOMAIN}
+              </p>
+              <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white [text-wrap:balance]">
+                Everything inside the portal, operated for your organization
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                Instead of stitching together separate webmail clients, automation scripts, and
+                compliance loggers, your team logs into one password-locked web portal built for
+                encrypted communication and agent-driven mail operations.
+              </p>
+            </div>
+
+            {/* Functional Segmented Module Switcher */}
+            <div
+              role="tablist"
+              aria-label="Portal product modules"
+              className="inline-flex flex-wrap items-center gap-1 p-1 rounded-lg bg-[#F7F8FA] dark:bg-[#0F1521] border border-slate-200 dark:border-slate-800 w-fit max-w-full"
+            >
+              {FEATURE_MODULES.map((mod) => {
+                const active = mod.id === activeTab;
+                return (
+                  <button
+                    key={mod.id}
+                    type="button"
+                    role="tab"
+                    aria-selected={active}
+                    onClick={() => setActiveTab(mod.id)}
+                    className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                      active
+                        ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                        : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                    }`}
+                  >
+                    {mod.tabLabel}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+            <div className="lg:col-span-6 p-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521] flex flex-col justify-between space-y-6">
+              <div className="space-y-4">
+                <h3 className="font-display text-xl font-semibold text-slate-900 dark:text-white leading-snug">
+                  {currentFeature.heading}
+                </h3>
+                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  {currentFeature.summary}
+                </p>
+                <ul className="space-y-2.5 pt-2">
+                  {currentFeature.bullets.map((bullet) => (
+                    <li
+                      key={bullet}
+                      className="flex items-start gap-2.5 text-sm text-slate-700 dark:text-slate-200"
+                    >
+                      <Check className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+                      <span>{bullet}</span>
+                    </li>
+                  ))}
+                </ul>
+              </div>
+
+              <div className="pt-5 border-t border-slate-200 dark:border-slate-800 flex flex-wrap items-center justify-between gap-4">
+                <span className="text-xs text-slate-500 dark:text-slate-400">
+                  {currentFeature.specLine}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => handleOpenPortal(currentFeature.portalRoute)}
+                  className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline whitespace-nowrap shrink-0"
+                >
+                  <span>{currentFeature.ctaLabel}</span>
+                  <ArrowRight className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            </div>
+
+            <div className="lg:col-span-6">
+              <div className="w-full h-full min-h-[300px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-[#0F1521]">
+                {workspaceImgLoaded ? (
+                  <img
+                    src={workspaceArtwork}
+                    alt="Minimalist desktop workstation displaying the webmailclient.ai encrypted inbox interface"
+                    referrerPolicy="no-referrer"
+                    onError={() => setWorkspaceImgLoaded(false)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex flex-col items-center justify-center p-8 text-center">
+                    <p className="font-display text-base font-semibold text-slate-900 dark:text-white">
+                      {PORTAL_DOMAIN}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-1">
+                      Unified encrypted webmail &amp; agent inbox console
+                    </p>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        </section>
+
+        {/* 03. Core Service Capabilities — Asymmetric Bento Grid */}
         <section
           id="capabilities"
-          className="py-14 border-t border-slate-200 dark:border-slate-800 space-y-8"
+          className="py-16 border-t border-slate-200 dark:border-slate-800 space-y-8"
         >
           <div className="max-w-2xl space-y-2">
             <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
               Built for teams that own their mail stack
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              Every workspace combines human mailboxes, automated agent accounts, and verifiable
-              cryptographic controls in a single web portal.
+              Every workspace includes full mailbox encryption, live Nylas v3 agent provisioning,
+              real-time team rooms, and an auditable REST API without vendor lock-in.
             </p>
           </div>
 
@@ -241,13 +625,13 @@ export function ProductWebsite({
                   01. Zero-Knowledge Encrypted Mail &amp; Smart Filters
                 </h3>
                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
-                  Encrypt outgoing messages in the browser with AES-256-GCM before transmission,
-                  inspect ciphertext and SHA-256 key fingerprints inline, and automatically route
-                  incoming threads by keyword, sender, domain, or wildcard pattern.
+                  Seal messages in the browser using AES-256-GCM before transmission, verify SHA-256
+                  key fingerprints inline, and automatically organize incoming mail with custom
+                  Smart Filter rules that execute on every live sync.
                 </p>
               </div>
               <div className="flex items-center justify-between pt-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <span>Web Crypto API · Offline Sync Queue · Custom Routing Rules</span>
+                <span>Web Crypto API · Offline Sync Queue · Wildcard Routing</span>
                 <button
                   type="button"
                   onClick={() => handleOpenPortal('mail')}
@@ -261,15 +645,15 @@ export function ProductWebsite({
             <div className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1521] flex flex-col justify-between space-y-6">
               <div className="space-y-2">
                 <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                  02. Nylas Agent Accounts
+                  02. Nylas v3 Agent Accounts
                 </h3>
                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Provision and manage dedicated agent inboxes directly via Nylas v3 custom grants
-                  with zero OAuth friction, live inbox sync, and one-click sender switching.
+                  Create and manage dedicated agent inboxes on your verified domain with live grant
+                  sync, usage tracking, and one-click sender switching.
                 </p>
               </div>
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 flex items-center justify-between text-xs text-slate-500 dark:text-slate-400">
-                <span>POST /v3/connect/custom</span>
+                <span>Custom Grants · Live Sync</span>
                 <button
                   type="button"
                   onClick={() => handleOpenPortal('agents')}
@@ -286,8 +670,8 @@ export function ProductWebsite({
                   03. Real-Time Collaboration &amp; Tasks
                 </h3>
                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Convert any message into a tracked task or calendar meeting, edit shared notes
-                  over live WebSockets, and monitor teammate presence across time zones.
+                  Turn emails into scheduled meetings or assigned tasks, co-edit shared operational
+                  notes over live WebSockets, and monitor teammate presence across time zones.
                 </p>
               </div>
               <div className="pt-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
@@ -295,22 +679,19 @@ export function ProductWebsite({
               </div>
             </div>
 
-            <div
-              id="security"
-              className="lg:col-span-2 p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521] flex flex-col justify-between space-y-6"
-            >
+            <div className="lg:col-span-2 p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521] flex flex-col justify-between space-y-6">
               <div className="space-y-2">
                 <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                  04. Audited REST API, Custom Domains &amp; Zero-Secret Frontend
+                  04. Password-Protected Portal, Audited REST API &amp; Compliance
                 </h3>
                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed max-w-2xl">
-                  All provider tokens stay strictly inside server-side environment secrets. Every
-                  API mutation records an immutable audit event with correlation IDs, RFC-7807
-                  problem details, and one-click CSV compliance export.
+                  Lock the entire portal behind a server-verified password before any session token
+                  is issued. Every API call produces correlation IDs, RFC-7807 error details, and
+                  immutable audit records exportable as CSV.
                 </p>
               </div>
               <div className="flex items-center justify-between pt-4 border-t border-slate-200 dark:border-slate-800 text-xs text-slate-500 dark:text-slate-400">
-                <span>HS256 JWT · SPF / DKIM / DMARC Tracking · Immutable Audit Log</span>
+                <span>scrypt Portal Lock · HS256 JWT · CSV Compliance Export</span>
                 <button
                   type="button"
                   onClick={() => handleOpenPortal('api')}
@@ -323,38 +704,223 @@ export function ProductWebsite({
           </div>
         </section>
 
-        {/* Domain Routing & Automatic SSL/TLS Table */}
-        <section
-          id="domains"
-          className="py-14 border-t border-slate-200 dark:border-slate-800 space-y-6"
-        >
-          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
-            <div className="space-y-2 max-w-2xl">
-              <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
-                Domain Routing &amp; Automatic SSL
-              </h2>
-              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Point these DNS records to your UpCloud server (<code className="font-mono">{DEFAULT_UPCLOUD_IP}</code>).
-                Caddy provisions and renews Let&apos;s Encrypt TLS certificates automatically for both{' '}
-                <code className="font-mono">{PRODUCT_WEBSITE_DOMAIN}</code> and{' '}
-                <code className="font-mono">{PORTAL_DOMAIN}</code>.
-              </p>
-            </div>
-            <button
-              type="button"
-              onClick={() => void handleCopy(`https://${PORTAL_DOMAIN}/api/v1/nylas/callback`)}
-              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0 self-start"
-            >
-              {copiedValue === `https://${PORTAL_DOMAIN}/api/v1/nylas/callback` ? (
-                <Check className="w-3.5 h-3.5 text-emerald-600" />
-              ) : (
-                <Copy className="w-3.5 h-3.5" />
-              )}
-              Copy Portal Nylas Callback URI
-            </button>
+        {/* 04. Proof & Customer Outcomes (Adjacent to Capabilities) */}
+        <section className="py-16 border-t border-slate-200 dark:border-slate-800 space-y-8">
+          <div className="max-w-2xl space-y-2">
+            <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
+              Measured results in security-sensitive operations
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              How legal, security, and infrastructure teams use {PRODUCT_WEBSITE_DOMAIN} to isolate
+              confidential mail and automate agent workflows.
+            </p>
           </div>
 
-          <div className="border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto bg-white dark:bg-[#0F1521]">
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6">
+            {CUSTOMER_OUTCOMES.map((item) => (
+              <figure
+                key={item.author}
+                className="p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1521] flex flex-col justify-between space-y-6"
+              >
+                <div className="space-y-3">
+                  <div>
+                    <p className="font-mono text-lg font-semibold tabular-nums text-slate-900 dark:text-white">
+                      {item.metric}
+                    </p>
+                    <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
+                      {item.context}
+                    </p>
+                  </div>
+                  <blockquote className="text-sm text-slate-700 dark:text-slate-200 leading-relaxed">
+                    &ldquo;{item.quote}&rdquo;
+                  </blockquote>
+                </div>
+                <figcaption className="pt-4 border-t border-slate-200 dark:border-slate-800 text-xs">
+                  <p className="font-semibold text-slate-900 dark:text-white">{item.author}</p>
+                  <p className="text-slate-500 dark:text-slate-400">{item.role}</p>
+                </figcaption>
+              </figure>
+            ))}
+          </div>
+        </section>
+
+        {/* 05. Service Pricing Plans */}
+        <section
+          id="pricing"
+          className="py-16 border-t border-slate-200 dark:border-slate-800 space-y-8"
+        >
+          <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4">
+            <div className="max-w-2xl space-y-2">
+              <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
+                Transparent service pricing
+              </h2>
+              <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                Every plan includes automatic Let&apos;s Encrypt TLS 1.3, browser-side AES-256-GCM
+                encryption, and password-gated access to your portal.
+              </p>
+            </div>
+
+            <div
+              role="group"
+              aria-label="Billing interval"
+              className="inline-flex items-center gap-1 p-1 rounded-lg bg-[#F7F8FA] dark:bg-[#0F1521] border border-slate-200 dark:border-slate-800 self-start"
+            >
+              <button
+                type="button"
+                onClick={() => setBillingCycle('monthly')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  billingCycle === 'monthly'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Monthly
+              </button>
+              <button
+                type="button"
+                onClick={() => setBillingCycle('annual')}
+                className={`px-3 py-1.5 text-xs font-medium rounded-md transition-colors whitespace-nowrap shrink-0 ${
+                  billingCycle === 'annual'
+                    ? 'bg-white dark:bg-slate-800 text-slate-900 dark:text-white shadow-sm'
+                    : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-white'
+                }`}
+              >
+                Annual (Save 18%)
+              </button>
+            </div>
+          </div>
+
+          <div className="grid grid-cols-1 lg:grid-cols-3 gap-6 items-stretch">
+            {PRICING_TIERS.map((tier) => {
+              const price = billingCycle === 'annual' ? tier.annualPrice : tier.monthlyPrice;
+              const isSelected = selectedPlan === tier.id;
+              return (
+                <div
+                  key={tier.id}
+                  className={`p-6 rounded-xl border flex flex-col justify-between space-y-6 ${
+                    tier.recommended
+                      ? 'border-blue-700 dark:border-blue-500 bg-[#F7F8FA] dark:bg-[#0F1521]'
+                      : 'border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0F1521]'
+                  }`}
+                >
+                  <div className="space-y-4">
+                    <div className="space-y-1">
+                      <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                        {tier.recommended ? 'Most Selected · Managed Portal' : 'Managed Service Plan'}
+                      </p>
+                      <h3 className="font-display text-xl font-semibold text-slate-900 dark:text-white">
+                        {tier.name}
+                      </h3>
+                      <p className="text-xs text-slate-600 dark:text-slate-300 leading-relaxed">
+                        {tier.tagline}
+                      </p>
+                    </div>
+
+                    <div className="pt-2 flex items-baseline gap-1.5">
+                      <span className="font-display text-3xl font-bold tabular-nums text-slate-900 dark:text-white">
+                        ${price}
+                      </span>
+                      <span className="text-xs text-slate-500 dark:text-slate-400">
+                        / month {billingCycle === 'annual' ? 'billed annually' : 'billed monthly'}
+                      </span>
+                    </div>
+
+                    <ul className="space-y-2.5 pt-4 border-t border-slate-200 dark:border-slate-800">
+                      {tier.includes.map((line) => (
+                        <li
+                          key={line}
+                          className="flex items-start gap-2 text-xs text-slate-700 dark:text-slate-200"
+                        >
+                          <Check className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+                          <span>{line}</span>
+                        </li>
+                      ))}
+                    </ul>
+                  </div>
+
+                  <button
+                    type="button"
+                    onClick={() => handleSelectPlan(tier.id)}
+                    className={`w-full py-2.5 px-4 text-xs font-medium rounded-lg transition-colors whitespace-nowrap ${
+                      tier.recommended || isSelected
+                        ? 'bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white'
+                        : 'border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {tier.ctaLabel}
+                  </button>
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* 06. Security Architecture, Dedicated Infrastructure & Live Domain SSL */}
+        <section
+          id="security"
+          className="py-16 border-t border-slate-200 dark:border-slate-800 space-y-10"
+        >
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-stretch">
+            <div className="lg:col-span-5">
+              <div className="w-full h-full min-h-[260px] rounded-xl overflow-hidden border border-slate-200 dark:border-slate-800 bg-slate-100 dark:bg-[#0F1521]">
+                {infraImgLoaded ? (
+                  <img
+                    src={infraArtwork}
+                    alt="Minimalist European private cloud data center hall hosting dedicated webmailclient.ai servers"
+                    referrerPolicy="no-referrer"
+                    onError={() => setInfraImgLoaded(false)}
+                    className="w-full h-full object-cover"
+                  />
+                ) : (
+                  <div className="w-full h-full flex items-center justify-center p-6 text-xs text-slate-500">
+                    Dedicated UpCloud Infrastructure · {DEFAULT_UPCLOUD_IP}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            <div className="lg:col-span-7 flex flex-col justify-between space-y-6">
+              <div className="space-y-3">
+                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                  Dedicated Infrastructure · Automatic TLS 1.3 · Portal Password Gate
+                </p>
+                <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
+                  Isolated hosting and live domain routing
+                </h2>
+                <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                  Your production deployment runs on an isolated UpCloud node (
+                  <code className="font-mono text-xs">{DEFAULT_UPCLOUD_IP}</code>) fronted by Caddy
+                  for automatic Let&apos;s Encrypt TLS issuance and strict HSTS headers. Provider
+                  keys and portal passwords remain exclusively inside server-side secrets.
+                </p>
+              </div>
+
+              <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
+                <div className="min-w-0 text-xs text-slate-600 dark:text-slate-400 space-y-0.5">
+                  <p className="font-medium text-slate-900 dark:text-white">
+                    Production Nylas OAuth Callback URI
+                  </p>
+                  <p className="font-mono text-[11px] break-all">
+                    https://{PORTAL_DOMAIN}/api/v1/nylas/callback
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => void handleCopy(`https://${PORTAL_DOMAIN}/api/v1/nylas/callback`)}
+                  className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 whitespace-nowrap shrink-0"
+                >
+                  {copiedValue === `https://${PORTAL_DOMAIN}/api/v1/nylas/callback` ? (
+                    <Check className="w-3.5 h-3.5 text-emerald-600" />
+                  ) : (
+                    <Copy className="w-3.5 h-3.5" />
+                  )}
+                  Copy Callback URI
+                </button>
+              </div>
+            </div>
+          </div>
+
+          <div className="w-full max-w-full border border-slate-200 dark:border-slate-800 rounded-xl overflow-x-auto bg-white dark:bg-[#0F1521]">
             <table className="w-full text-left text-sm border-collapse">
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-slate-900/60 text-xs font-medium text-slate-500 dark:text-slate-400">
@@ -401,46 +967,117 @@ export function ProductWebsite({
           </div>
         </section>
 
-        {/* Custom Domain Onboarding Form */}
+        {/* 07. Frequently Asked Questions */}
         <section
-          id="onboarding"
-          className="py-14 border-t border-slate-200 dark:border-slate-800"
+          id="faq"
+          className="py-16 border-t border-slate-200 dark:border-slate-800 grid grid-cols-1 lg:grid-cols-12 gap-8 items-start"
+        >
+          <div className="lg:col-span-4 space-y-2">
+            <h2 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
+              Common questions
+            </h2>
+            <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+              Technical answers on portal password protection, Nylas v3 agent accounts, and
+              dedicated domain encryption.
+            </p>
+          </div>
+
+          <div className="lg:col-span-8 divide-y divide-slate-200 dark:divide-slate-800 border-y border-slate-200 dark:border-slate-800">
+            {FAQ_ITEMS.map((item, idx) => {
+              const isOpen = openFaqIndex === idx;
+              return (
+                <div key={item.q} className="py-4">
+                  <button
+                    type="button"
+                    aria-expanded={isOpen}
+                    onClick={() => setOpenFaqIndex(isOpen ? -1 : idx)}
+                    className="w-full flex items-center justify-between gap-4 text-left"
+                  >
+                    <span className="font-display text-sm sm:text-base font-semibold text-slate-900 dark:text-white">
+                      {item.q}
+                    </span>
+                    <ChevronDown
+                      className={`w-4 h-4 text-slate-500 shrink-0 transition-transform ${
+                        isOpen ? 'rotate-180' : ''
+                      }`}
+                    />
+                  </button>
+                  {isOpen && (
+                    <p className="mt-3 text-sm text-slate-600 dark:text-slate-300 leading-relaxed pr-6">
+                      {item.a}
+                    </p>
+                  )}
+                </div>
+              );
+            })}
+          </div>
+        </section>
+
+        {/* 08. Conversion — Service Provisioning & Custom Domain Request */}
+        <section
+          id="start"
+          className="py-16 border-t border-slate-200 dark:border-slate-800"
         >
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-            <div className="lg:col-span-5 space-y-2">
-              <h2 className="font-display text-2xl font-semibold tracking-tight text-slate-900 dark:text-white">
-                Deploy on your domain
+            <div className="lg:col-span-5 space-y-3">
+              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
+                Dedicated Portal Provisioning
+              </p>
+              <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
+                Launch your encrypted mail portal
               </h2>
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Bring your organization domain for enforced DMARC, automatic Let&apos;s Encrypt SSL,
-                and dedicated Nylas agent accounts.
+                Request a managed workspace on your custom domain with automatic Let&apos;s Encrypt
+                SSL, a password-protected portal gate, and Nylas v3 agent accounts—or sign directly
+                into {PORTAL_DOMAIN} now.
               </p>
+              <div className="pt-2">
+                <button
+                  type="button"
+                  onClick={() => handleOpenPortal('mail')}
+                  className="inline-flex items-center gap-1.5 text-sm font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                >
+                  <span>Already have portal access? Open {PORTAL_DOMAIN}</span>
+                  <ArrowRight className="w-4 h-4" />
+                </button>
+              </div>
             </div>
 
             <div className="lg:col-span-7 p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521]">
-              {formSubmitted ? (
-                <div className="space-y-3">
-                  <p className="font-display text-base font-semibold text-slate-900 dark:text-white">
-                    Onboarding workspace ready
+              {submittedRecord ? (
+                <div className="space-y-4">
+                  <p className="font-display text-lg font-semibold text-slate-900 dark:text-white">
+                    Provisioning request recorded
                   </p>
-                  <p className="text-sm text-slate-600 dark:text-slate-300">
-                    Recorded configuration request for{' '}
-                    <span className="font-mono text-xs">{contactEmail}</span>
-                    {contactDomain ? ` (${contactDomain})` : ''}. Open{' '}
-                    <span className="font-mono text-xs">{PORTAL_DOMAIN}</span> to manage domains
-                    and agent grants directly.
+                  <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
+                    Reference <span className="font-mono text-xs">{submittedRecord.id}</span> for{' '}
+                    <span className="font-mono text-xs">{submittedRecord.email}</span> (
+                    {submittedRecord.plan.toUpperCase()} · {submittedRecord.billing} ·{' '}
+                    {submittedRecord.seats} seats
+                    {submittedRecord.domain ? ` · ${submittedRecord.domain}` : ''}). You can enter{' '}
+                    <span className="font-mono text-xs">{PORTAL_DOMAIN}</span> immediately using
+                    your portal password.
                   </p>
-                  <button
-                    type="button"
-                    onClick={() => handleOpenPortal('mail')}
-                    className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white"
-                  >
-                    <span>Open {PORTAL_DOMAIN}</span>
-                    <ArrowRight className="w-3.5 h-3.5" />
-                  </button>
+                  <div className="flex flex-wrap items-center gap-3">
+                    <button
+                      type="button"
+                      onClick={() => handleOpenPortal('mail')}
+                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white"
+                    >
+                      <span>Open {PORTAL_DOMAIN}</span>
+                      <ArrowRight className="w-3.5 h-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => setSubmittedRecord(null)}
+                      className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                    >
+                      Submit another inquiry
+                    </button>
+                  </div>
                 </div>
               ) : (
-                <form onSubmit={handleOnboardingSubmit} className="space-y-4">
+                <form onSubmit={(e) => void handleOnboardingSubmit(e)} className="space-y-4">
                   {formError && (
                     <p
                       role="alert"
@@ -449,6 +1086,7 @@ export function ProductWebsite({
                       {formError}
                     </p>
                   )}
+
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                     <div className="space-y-1">
                       <label
@@ -469,27 +1107,86 @@ export function ProductWebsite({
                     </div>
                     <div className="space-y-1">
                       <label
+                        htmlFor="website-company"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        Organization Name
+                      </label>
+                      <input
+                        id="website-company"
+                        type="text"
+                        value={contactCompany}
+                        onChange={(e) => setContactCompany(e.target.value)}
+                        placeholder="Acme Security Inc."
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                      />
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                    <div className="space-y-1">
+                      <label
                         htmlFor="website-custom-domain"
                         className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                       >
-                        Target Domain (Optional)
+                        Portal Domain (Optional)
                       </label>
                       <input
                         id="website-custom-domain"
                         type="text"
                         value={contactDomain}
                         onChange={(e) => setContactDomain(e.target.value)}
-                        placeholder="mail.company.com"
+                        placeholder="portal.company.com"
                         className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
                       />
                     </div>
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="website-plan"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        Service Plan
+                      </label>
+                      <select
+                        id="website-plan"
+                        value={selectedPlan}
+                        onChange={(e) => setSelectedPlan(e.target.value as PlanId)}
+                        className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                      >
+                        <option value="starter">Starter ($19/mo)</option>
+                        <option value="pro">Pro Team ($49/mo)</option>
+                        <option value="enterprise">Dedicated ($149/mo)</option>
+                      </select>
+                    </div>
+                    <div className="space-y-1">
+                      <label
+                        htmlFor="website-seats"
+                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                      >
+                        Team Seats
+                      </label>
+                      <input
+                        id="website-seats"
+                        type="number"
+                        min={1}
+                        max={500}
+                        value={contactSeats}
+                        onChange={(e) => setContactSeats(e.target.value)}
+                        className="w-full px-3 py-2 text-sm font-mono tabular-nums rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
+                      />
+                    </div>
                   </div>
-                  <div className="flex items-center justify-end">
+
+                  <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
+                    <span className="text-xs text-slate-500 dark:text-slate-400">
+                      Includes dedicated password gate &amp; automatic Let&apos;s Encrypt TLS
+                    </span>
                     <button
                       type="submit"
-                      className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white whitespace-nowrap shrink-0"
+                      disabled={submitting}
+                      className="px-5 py-2.5 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 text-white whitespace-nowrap shrink-0"
                     >
-                      Request Domain Setup
+                      {submitting ? 'Submitting...' : 'Request Portal Provisioning'}
                     </button>
                   </div>
                 </form>
@@ -527,6 +1224,12 @@ export function ProductWebsite({
             >
               Agent Accounts
             </button>
+            <a
+              href="#pricing"
+              className="hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              Pricing
+            </a>
             <button
               type="button"
               onClick={onToggleTheme}

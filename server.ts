@@ -3,6 +3,7 @@ import crypto from 'node:crypto';
 import http from 'node:http';
 import path from 'node:path';
 import express, { type NextFunction, type Request, type Response } from 'express';
+import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
 import {
   INITIAL_API_KEYS,
@@ -43,6 +44,15 @@ import {
 } from './src/lib/smartFolders.ts';
 import { formatAuditLogsCsv, generateComplianceReport } from './src/lib/reporting.ts';
 import {
+  createPortalRateLimiter,
+  hashPortalPassword,
+  signPortalSessionToken,
+  validatePortalPasswordPolicy,
+  verifyEnvPasscodeTimingSafe,
+  verifyPortalPassword,
+  verifyPortalSessionToken,
+} from './src/lib/portalAuth.ts';
+import {
   buildUpCloudAuthHeader,
   buildUpCloudCloudInit,
   buildUpCloudCreateServerPayload,
@@ -53,6 +63,20 @@ import {
   type UpCloudServerResponse,
   type UpCloudStorageTemplate,
 } from './src/lib/upcloud.ts';
+import {
+  MAX_DOCUMENT_UPLOAD_BYTES,
+  resolveDocumentMimeType,
+  validateTargetLanguageCode,
+  type ChatRolePresetId,
+  type ChatSpeedMode,
+} from './src/lib/aiCatalog.ts';
+import {
+  analyzeUploadedDocument,
+  askGroundedDocumentQuestion,
+  classifyGeminiError,
+  connectLiveTranslatorSession,
+  createGeminiChatStream,
+} from './src/lib/geminiServer.ts';
 import { OPENAPI_SPEC } from './src/server/openapi.ts';
 import type {
   ApiKeyRecord,
@@ -83,6 +107,21 @@ interface AuthenticatedRequest extends Request {
 const PORT = Number(process.env.PORT || 3000);
 const IS_PROD = process.env.NODE_ENV === 'production';
 
+const PORTAL_SESSION_SECRET =
+  (process.env.JWT_SECRET || '').trim() || crypto.randomBytes(32).toString('hex');
+const portalRateLimiter = createPortalRateLimiter({ maxAttempts: 10, windowMs: 5 * 60 * 1000 });
+
+interface ServiceInquiryRecord {
+  id: string;
+  email: string;
+  company?: string;
+  domain?: string;
+  plan: 'starter' | 'pro' | 'enterprise';
+  billing: 'monthly' | 'annual';
+  seats: number;
+  createdAt: string;
+}
+
 // Server-authoritative state (persisted in Firestore on client when signed in; backed by server state for REST & WebSockets)
 const store = {
   messages: structuredClone(INITIAL_MESSAGES) as EmailMessage[],
@@ -95,7 +134,24 @@ const store = {
   chatMessages: structuredClone(INITIAL_CHAT_MESSAGES) as ChatMessage[],
   sharedDocs: structuredClone(INITIAL_SHARED_DOCS) as SharedDocument[],
   nylasMailboxes: [] as ConnectedMailbox[],
+  claimedPortalPasswordHash: null as string | null,
+  serviceInquiries: [] as ServiceInquiryRecord[],
 };
+
+function getPortalPasswordConfig() {
+  const envPassword = (process.env.PORTAL_ACCESS_PASSWORD || '').trim();
+  const envManaged = Boolean(envPassword && envPassword !== 'MY_PORTAL_ACCESS_PASSWORD');
+  const passwordConfigured = envManaged || Boolean(store.claimedPortalPasswordHash);
+  return { envPassword, envManaged, passwordConfigured };
+}
+
+function getRequestPortalToken(req: Request): string {
+  const headerVal = req.headers['x-portal-token'];
+  if (typeof headerVal === 'string' && headerVal.trim()) {
+    return headerVal.trim();
+  }
+  return '';
+}
 
 // Short-lived one-time OAuth CSRF state tokens (10-minute TTL)
 const pendingNylasStates = new Map<
@@ -248,10 +304,312 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
 </html>`);
   });
 
-  // Issue scoped HS256 JWT Bearer token
+  // --- Portal Password Gate & Session Endpoints ---
+
+  app.get('/api/v1/portal-auth/status', (req: Request, res: Response) => {
+    const cfg = getPortalPasswordConfig();
+    const token = getRequestPortalToken(req);
+    const verified = verifyPortalSessionToken(token, PORTAL_SESSION_SECRET);
+    res.json({
+      passwordConfigured: cfg.passwordConfigured,
+      envManaged: cfg.envManaged,
+      unlocked: cfg.passwordConfigured && verified.valid,
+      expiresAt: verified.valid && verified.claims ? new Date(verified.claims.exp * 1000).toISOString() : null,
+    });
+  });
+
+  app.post('/api/v1/portal-auth/setup', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const cfg = getPortalPasswordConfig();
+      if (cfg.passwordConfigured) {
+        throw new ApiError({
+          status: 409,
+          code: 'PORTAL_PASSWORD_ALREADY_SET',
+          title: 'Portal Password Already Configured',
+          detail: 'A portal password is already set. Unlock the portal with the existing password.',
+        });
+      }
+
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+      const policy = validatePortalPasswordPolicy(password);
+      if (!policy.valid) {
+        throw new ValidationError(policy.reason || 'Invalid portal password.', { password: policy.reason || 'Invalid' });
+      }
+      if (password !== confirmPassword) {
+        throw new ValidationError('Password confirmation does not match.', {
+          confirmPassword: 'Passwords must match.',
+        });
+      }
+
+      store.claimedPortalPasswordHash = hashPortalPassword(password);
+      const clientIp = req.ip || 'unknown';
+      portalRateLimiter.reset(clientIp);
+      const session = signPortalSessionToken(PORTAL_SESSION_SECRET, { method: 'claimed' });
+
+      recordAudit({
+        actorEmail: 'portal-admin',
+        action: 'PORTAL_PASSWORD_SET',
+        resource: '/api/v1/portal-auth/setup',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({
+        unlocked: true,
+        passwordConfigured: true,
+        envManaged: false,
+        portalToken: session.token,
+        expiresAt: session.expiresAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/portal-auth/unlock', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const clientIp = req.ip || 'unknown';
+      const limit = portalRateLimiter.check(clientIp);
+      if (!limit.allowed) {
+        throw new ApiError({
+          status: 429,
+          code: 'PORTAL_RATE_LIMITED',
+          title: 'Too Many Unlock Attempts',
+          detail: `Wait ${limit.retryAfterSec} seconds before attempting to unlock the portal again.`,
+        });
+      }
+
+      const cfg = getPortalPasswordConfig();
+      if (!cfg.passwordConfigured) {
+        throw new ApiError({
+          status: 409,
+          code: 'PORTAL_PASSWORD_NOT_SET',
+          title: 'Portal Password Not Configured Yet',
+          detail: 'Set an initial portal password first.',
+        });
+      }
+
+      const password = typeof req.body?.password === 'string' ? req.body.password : '';
+      const valid = cfg.envManaged
+        ? verifyEnvPasscodeTimingSafe(password, cfg.envPassword)
+        : verifyPortalPassword(password, store.claimedPortalPasswordHash || '');
+
+      if (!valid) {
+        portalRateLimiter.recordFailure(clientIp);
+        recordAudit({
+          actorEmail: 'unauthenticated',
+          action: 'PORTAL_UNLOCK_FAILED',
+          resource: '/api/v1/portal-auth/unlock',
+          method: 'POST',
+          status: 'denied',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+        throw new ApiError({
+          status: 401,
+          code: 'INVALID_PORTAL_PASSWORD',
+          title: 'Invalid Portal Password',
+          detail: 'The password entered does not match this portal.',
+        });
+      }
+
+      portalRateLimiter.reset(clientIp);
+      const session = signPortalSessionToken(PORTAL_SESSION_SECRET, {
+        method: cfg.envManaged ? 'env' : 'claimed',
+      });
+
+      recordAudit({
+        actorEmail: 'portal-session',
+        action: 'PORTAL_UNLOCKED',
+        resource: '/api/v1/portal-auth/unlock',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({
+        unlocked: true,
+        passwordConfigured: true,
+        envManaged: cfg.envManaged,
+        portalToken: session.token,
+        expiresAt: session.expiresAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/portal-auth/change-password', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const token = getRequestPortalToken(req);
+      const verified = verifyPortalSessionToken(token, PORTAL_SESSION_SECRET);
+      if (!verified.valid) {
+        throw new ApiError({
+          status: 401,
+          code: 'PORTAL_LOCKED',
+          title: 'Portal Session Required',
+          detail: 'Unlock the portal before changing the portal password.',
+        });
+      }
+
+      const cfg = getPortalPasswordConfig();
+      if (cfg.envManaged) {
+        throw new ApiError({
+          status: 403,
+          code: 'PORTAL_PASSWORD_ENV_MANAGED',
+          title: 'Managed by Environment Secret',
+          detail: 'This portal password is set via PORTAL_ACCESS_PASSWORD. Update the secret in Settings -> Secrets.',
+        });
+      }
+
+      const currentPassword = typeof req.body?.currentPassword === 'string' ? req.body.currentPassword : '';
+      const newPassword = typeof req.body?.newPassword === 'string' ? req.body.newPassword : '';
+      const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
+
+      if (!verifyPortalPassword(currentPassword, store.claimedPortalPasswordHash || '')) {
+        throw new ApiError({
+          status: 401,
+          code: 'INVALID_CURRENT_PASSWORD',
+          title: 'Current Password Incorrect',
+          detail: 'Your current portal password did not match.',
+        });
+      }
+
+      const policy = validatePortalPasswordPolicy(newPassword);
+      if (!policy.valid) {
+        throw new ValidationError(policy.reason || 'Invalid new password.', {
+          newPassword: policy.reason || 'Invalid',
+        });
+      }
+      if (newPassword !== confirmPassword) {
+        throw new ValidationError('New password confirmation does not match.', {
+          confirmPassword: 'Passwords must match.',
+        });
+      }
+
+      store.claimedPortalPasswordHash = hashPortalPassword(newPassword);
+      const session = signPortalSessionToken(PORTAL_SESSION_SECRET, { method: 'claimed' });
+
+      recordAudit({
+        actorEmail: 'portal-admin',
+        action: 'PORTAL_PASSWORD_CHANGED',
+        resource: '/api/v1/portal-auth/change-password',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({
+        updated: true,
+        portalToken: session.token,
+        expiresAt: session.expiresAt,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/portal-auth/lock', (req: Request, res: Response) => {
+    const authReq = req as AuthenticatedRequest;
+    recordAudit({
+      actorEmail: 'portal-session',
+      action: 'PORTAL_LOCKED',
+      resource: '/api/v1/portal-auth/lock',
+      method: 'POST',
+      status: 'success',
+      ip: req.ip,
+      requestId: authReq.requestId,
+    });
+    res.json({ locked: true });
+  });
+
+  // Public service website provisioning / onboarding inquiry endpoint (webmailclient.ai)
+  app.post('/api/v1/service-inquiries', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const email = sanitizeString(req.body?.email, 254).toLowerCase();
+      const company = sanitizeString(req.body?.company, 120) || undefined;
+      const domain = sanitizeString(req.body?.domain, 120).toLowerCase() || undefined;
+      const rawPlan = sanitizeString(req.body?.plan, 32).toLowerCase();
+      const plan: ServiceInquiryRecord['plan'] =
+        rawPlan === 'starter' || rawPlan === 'enterprise' ? rawPlan : 'pro';
+      const billing: ServiceInquiryRecord['billing'] =
+        req.body?.billing === 'monthly' ? 'monthly' : 'annual';
+      const seatsRaw = Number(req.body?.seats ?? 5);
+      const seats = Number.isFinite(seatsRaw) ? Math.min(500, Math.max(1, Math.round(seatsRaw))) : 5;
+
+      const fieldErrors: Record<string, string> = {};
+      if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email)) {
+        fieldErrors.email = 'Enter a valid work email address.';
+      }
+      if (domain && !/^[a-z0-9.-]+\.[a-z]{2,}$/.test(domain)) {
+        fieldErrors.domain = 'Enter a valid domain name (for example, company.com).';
+      }
+      if (Object.keys(fieldErrors).length > 0) {
+        throw new ValidationError('Service inquiry validation failed.', fieldErrors);
+      }
+
+      const inquiry: ServiceInquiryRecord = {
+        id: `inq-${Date.now()}`,
+        email,
+        company,
+        domain,
+        plan,
+        billing,
+        seats,
+        createdAt: new Date().toISOString(),
+      };
+      store.serviceInquiries.unshift(inquiry);
+      if (store.serviceInquiries.length > 200) store.serviceInquiries.pop();
+
+      recordAudit({
+        actorEmail: email,
+        action: 'SERVICE_INQUIRY_SUBMITTED',
+        resource: `/api/v1/service-inquiries/${inquiry.id}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({ data: inquiry });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Issue scoped HS256 JWT Bearer token (requires verified portal unlock session)
   app.post('/api/v1/auth/token', (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
+      const portalToken = getRequestPortalToken(req);
+      const portalVerified = verifyPortalSessionToken(portalToken, PORTAL_SESSION_SECRET);
+      if (!portalVerified.valid) {
+        recordAudit({
+          actorEmail: 'unauthenticated',
+          action: 'JWT_TOKEN_DENIED_PORTAL_LOCKED',
+          resource: '/api/v1/auth/token',
+          method: 'POST',
+          status: 'denied',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+        throw new ApiError({
+          status: 401,
+          code: 'PORTAL_LOCKED',
+          title: 'Portal Unlock Required',
+          detail: 'Unlock the portal with the portal password before requesting a workspace token.',
+        });
+      }
+
       const email = sanitizeString(req.body?.email, 254) || 'michaelts259@gmail.com';
       const name = sanitizeString(req.body?.name, 120) || 'Workspace Member';
       if (!email.includes('@')) {
@@ -1250,8 +1608,28 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
 
   // --- Nylas v3 Agent Accounts & Grants Management Endpoints ---
 
-  app.get('/api/v1/nylas/agents', async (_req: Request, res: Response, next: NextFunction) => {
+  app.get('/api/v1/nylas/agents', async (req: Request, res: Response, next: NextFunction) => {
     try {
+      const portalToken = getRequestPortalToken(req);
+      const portalOk = verifyPortalSessionToken(portalToken, PORTAL_SESSION_SECRET).valid;
+      let jwtOk = false;
+      if (!portalOk && req.headers.authorization) {
+        try {
+          verifyWorkspaceToken(extractBearerToken(req.headers.authorization));
+          jwtOk = true;
+        } catch {
+          jwtOk = false;
+        }
+      }
+      if (!portalOk && !jwtOk) {
+        throw new ApiError({
+          status: 401,
+          code: 'PORTAL_LOCKED',
+          title: 'Portal Unlock Required',
+          detail: 'Unlock the portal before viewing Nylas Agent Accounts.',
+        });
+      }
+
       const cfg = getNylasConfig();
       if (!cfg.configured) {
         res.status(200).json({
@@ -1599,6 +1977,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         nylasApiKey: process.env.NYLAS_API_KEY,
         nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
         jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
+        portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
         hostPort: 80,
         containerPort: 8080,
       });
@@ -1821,6 +2200,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         nylasApiKey: process.env.NYLAS_API_KEY,
         nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
         jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
+        portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
         hostPort: 80,
         containerPort: 8080,
       });
@@ -2085,6 +2465,220 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     res.json({ data: store.auditLogs, total: store.auditLogs.length });
   });
 
+  // =========================================================================
+  // Gemini AI Suite (Server-Side Only via @google/genai)
+  // =========================================================================
+  const docUpload = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+      fileSize: MAX_DOCUMENT_UPLOAD_BYTES,
+      files: 1,
+    },
+  });
+
+  app.post('/api/v1/ai/chat', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const message = sanitizeString(req.body?.message, 12000);
+      if (!message) {
+        throw new ValidationError('A non-empty message is required.', {
+          message: 'Enter a prompt for the Gemini assistant.',
+        });
+      }
+
+      const speedMode = sanitizeString(req.body?.speedMode, 24) as ChatSpeedMode;
+      const rolePreset = sanitizeString(req.body?.rolePreset, 40) as ChatRolePresetId;
+      const customSystemInstruction = sanitizeString(req.body?.customSystemInstruction, 4000);
+      const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+      const history = rawHistory
+        .filter(
+          (item: unknown): item is { role: 'user' | 'model'; text: string } =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as { text?: unknown }).text === 'string' &&
+            ((item as { role?: unknown }).role === 'user' || (item as { role?: unknown }).role === 'model')
+        )
+        .slice(-24)
+        .map((item: { role: 'user' | 'model'; text: string }) => ({
+          role: item.role,
+          text: item.text.slice(0, 12000),
+        }));
+
+      const { model, stream } = await createGeminiChatStream({
+        message,
+        history,
+        speedMode,
+        rolePreset,
+        customSystemInstruction,
+      });
+
+      const wantsStream = req.body?.stream !== false;
+      if (!wantsStream) {
+        let fullText = '';
+        for await (const chunk of stream) {
+          if (chunk.text) fullText += chunk.text;
+        }
+        recordAudit({
+          actorEmail: authReq.authUser?.email || 'michaelts259@gmail.com',
+          action: 'GEMINI_CHAT_COMPLETED',
+          resource: `/api/v1/ai/chat (${model})`,
+          method: 'POST',
+          status: 'success',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+        res.json({ text: fullText, model });
+        return;
+      }
+
+      res.setHeader('Content-Type', 'text/event-stream; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-cache, no-transform');
+      res.setHeader('Connection', 'keep-alive');
+      res.flushHeaders?.();
+
+      res.write(`data: ${JSON.stringify({ meta: { model } })}\n\n`);
+
+      try {
+        for await (const chunk of stream) {
+          if (chunk.text) {
+            res.write(`data: ${JSON.stringify({ chunk: chunk.text })}\n\n`);
+          }
+        }
+        recordAudit({
+          actorEmail: authReq.authUser?.email || 'michaelts259@gmail.com',
+          action: 'GEMINI_CHAT_STREAMED',
+          resource: `/api/v1/ai/chat (${model})`,
+          method: 'POST',
+          status: 'success',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+        res.write(`data: ${JSON.stringify({ done: true, model })}\n\n`);
+        res.end();
+      } catch (streamErr) {
+        const classified = classifyGeminiError(streamErr);
+        res.write(`data: ${JSON.stringify({ error: classified.message, code: classified.code })}\n\n`);
+        res.end();
+      }
+    } catch (err) {
+      next(classifyGeminiError(err));
+    }
+  });
+
+  app.post(
+    '/api/v1/ai/analyze-doc',
+    requireJwt,
+    (req: Request, res: Response, next: NextFunction) => {
+      docUpload.single('file')(req, res, (uploadErr: unknown) => {
+        if (uploadErr) {
+          const msg =
+            uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
+              ? 'Uploaded file exceeds the 25 MB limit.'
+              : uploadErr instanceof Error
+                ? uploadErr.message
+                : 'File upload failed.';
+          next(new ValidationError(msg, { file: msg }));
+          return;
+        }
+        next();
+      });
+    },
+    async (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const authReq = req as AuthenticatedRequest;
+        const uploadedFile = req.file;
+        if (!uploadedFile || !uploadedFile.buffer?.byteLength) {
+          throw new ValidationError('Please upload a PDF, Word, Excel, or PowerPoint file.', {
+            file: 'File is required.',
+          });
+        }
+
+        const resolvedType = resolveDocumentMimeType(
+          uploadedFile.originalname,
+          uploadedFile.mimetype
+        );
+        if (!resolvedType) {
+          throw new ValidationError(
+            'Unsupported file format. Upload a .pdf, .docx, .xlsx, or .pptx document.',
+            { file: 'Allowed formats: .pdf, .docx, .xlsx, .pptx' }
+          );
+        }
+
+        const focusPrompt = sanitizeString(req.body?.focusPrompt, 1000);
+        const result = await analyzeUploadedDocument({
+          buffer: uploadedFile.buffer,
+          fileName: sanitizeString(uploadedFile.originalname, 200) || `document${resolvedType.extension}`,
+          mimeType: resolvedType.mimeType,
+          focusPrompt,
+        });
+
+        recordAudit({
+          actorEmail: authReq.authUser?.email || 'michaelts259@gmail.com',
+          action: 'GEMINI_DOCUMENT_ANALYZED',
+          resource: `${result.fileName} (${resolvedType.extension})`,
+          method: 'POST',
+          status: 'success',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+
+        res.json({ data: result });
+      } catch (err) {
+        next(classifyGeminiError(err));
+      }
+    }
+  );
+
+  app.post('/api/v1/ai/analyze-doc/ask', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const docSessionId = sanitizeString(req.body?.docSessionId, 80);
+      const question = sanitizeString(req.body?.question, 4000);
+
+      if (!docSessionId) {
+        throw new ValidationError('Document session ID is required.', {
+          docSessionId: 'Upload a document first.',
+        });
+      }
+      if (!question) {
+        throw new ValidationError('Question is required.', {
+          question: 'Enter a question about the uploaded document.',
+        });
+      }
+
+      const rawHistory = Array.isArray(req.body?.history) ? req.body.history : [];
+      const history = rawHistory
+        .filter(
+          (item: unknown): item is { role: 'user' | 'model'; text: string } =>
+            Boolean(item) &&
+            typeof item === 'object' &&
+            typeof (item as { text?: unknown }).text === 'string' &&
+            ((item as { role?: unknown }).role === 'user' || (item as { role?: unknown }).role === 'model')
+        )
+        .slice(-10);
+
+      const answer = await askGroundedDocumentQuestion({
+        docSessionId,
+        question,
+        history,
+      });
+
+      recordAudit({
+        actorEmail: authReq.authUser?.email || 'michaelts259@gmail.com',
+        action: 'GEMINI_DOCUMENT_QA',
+        resource: answer.fileName,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({ data: answer });
+    } catch (err) {
+      next(classifyGeminiError(err));
+    }
+  });
+
   // Centralized RFC-7807 API Error Handler
   app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
     const authReq = req as AuthenticatedRequest;
@@ -2118,11 +2712,130 @@ async function startServer() {
     });
   }
 
-  // Create HTTP server & attach WebSocket Server on the same port (3000)
+  // Create HTTP server & attach WebSocket Servers on the same port (3000) via a unified upgrade dispatcher
   const server = http.createServer(app);
-  const wss = new WebSocketServer({ server, path: '/ws' });
-  getWsClientCount = () => wss.clients.size;
+  const wss = new WebSocketServer({ noServer: true });
+  const translateWss = new WebSocketServer({ noServer: true });
+  getWsClientCount = () => wss.clients.size + translateWss.clients.size;
   const connectedPresence = new Map<WebSocket, PresenceUser>();
+
+  server.on('upgrade', (request, socket, head) => {
+    const parsedUrl = new URL(request.url || '/', 'http://localhost');
+    if (parsedUrl.pathname === '/ws') {
+      wss.handleUpgrade(request, socket, head, (ws) => {
+        wss.emit('connection', ws, request);
+      });
+      return;
+    }
+    if (parsedUrl.pathname === '/ws/translate') {
+      const token = parsedUrl.searchParams.get('token') || '';
+      try {
+        verifyWorkspaceToken(token);
+      } catch {
+        socket.write('HTTP/1.1 401 Unauthorized\r\n\r\n');
+        socket.destroy();
+        return;
+      }
+      translateWss.handleUpgrade(request, socket, head, (ws) => {
+        translateWss.emit('connection', ws, request);
+      });
+      return;
+    }
+  });
+
+  // Gemini Live Speech-to-Speech Translation WebSocket Bridge (/ws/translate)
+  translateWss.on('connection', (clientWs, req) => {
+    const parsedUrl = new URL(req.url || '/ws/translate', 'http://localhost');
+    const targetLanguageCode =
+      validateTargetLanguageCode(parsedUrl.searchParams.get('targetLanguage')) || 'es';
+    const echoTargetLanguage = parsedUrl.searchParams.get('echoTargetLanguage') === 'true';
+
+    const sendFrame = (payload: Record<string, unknown>) => {
+      if (clientWs.readyState === WebSocket.OPEN) {
+        clientWs.send(JSON.stringify(payload));
+      }
+    };
+
+    let closed = false;
+    const sessionPromise = connectLiveTranslatorSession({
+      targetLanguageCode,
+      echoTargetLanguage,
+      callbacks: {
+        onopen: () => {
+          sendFrame({
+            type: 'status',
+            state: 'connected',
+            model: 'gemini-3.5-live-translate-preview',
+            targetLanguageCode,
+            echoTargetLanguage,
+          });
+        },
+        onmessage: (message) => {
+          const content = message.serverContent;
+          if (content?.inputTranscription?.text) {
+            sendFrame({ type: 'transcript:input', text: content.inputTranscription.text });
+          }
+          if (content?.outputTranscription?.text) {
+            sendFrame({ type: 'transcript:output', text: content.outputTranscription.text });
+          }
+          for (const part of content?.modelTurn?.parts ?? []) {
+            if (part.inlineData?.data) {
+              sendFrame({ type: 'audio', audio: part.inlineData.data });
+            }
+          }
+          if (content?.interrupted) {
+            sendFrame({ type: 'interrupted' });
+          }
+          if (content?.turnComplete) {
+            sendFrame({ type: 'turnComplete' });
+          }
+        },
+        onerror: (err) => {
+          const classified = classifyGeminiError(
+            err instanceof Error ? err : new Error(String((err as { message?: unknown })?.message || 'Live translation error'))
+          );
+          sendFrame({ type: 'error', message: classified.message, code: classified.code });
+        },
+        onclose: () => {
+          sendFrame({ type: 'status', state: 'closed' });
+        },
+      },
+    }).catch((err) => {
+      const classified = classifyGeminiError(err);
+      sendFrame({ type: 'error', message: classified.message, code: classified.code });
+      clientWs.close();
+      return null;
+    });
+
+    clientWs.on('message', (raw) => {
+      if (closed) return;
+      try {
+        const parsed = JSON.parse(raw.toString()) as { audio?: string };
+        if (typeof parsed.audio === 'string' && parsed.audio.length > 0) {
+          void sessionPromise.then((session) => {
+            if (session && !closed) {
+              session.sendRealtimeInput({
+                audio: { data: parsed.audio!, mimeType: 'audio/pcm;rate=16000' },
+              });
+            }
+          });
+        }
+      } catch {
+        // Ignore malformed client audio frames
+      }
+    });
+
+    clientWs.on('close', () => {
+      closed = true;
+      void sessionPromise.then((session) => {
+        try {
+          session?.close();
+        } catch {
+          // ignore close errors
+        }
+      });
+    });
+  });
 
   function broadcast(payload: unknown) {
     const encoded = JSON.stringify(payload);
@@ -2234,6 +2947,7 @@ async function startServer() {
   // Graceful shutdown for Cloud Run SIGTERM / SIGINT
   const shutdown = () => {
     wss.close();
+    translateWss.close();
     server.close(() => {
       process.exit(0);
     });

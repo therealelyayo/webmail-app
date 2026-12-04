@@ -139,6 +139,35 @@ service cloud.firestore {
         && data.createdAt is timestamp;
     }
 
+    function isValidAiChatSession(data) {
+      return data.keys().hasAll(['ownerId', 'title', 'rolePreset', 'speedMode', 'model', 'messagesCount', 'lastMessagePreview', 'transcript', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['ownerId', 'title', 'rolePreset', 'speedMode', 'model', 'messagesCount', 'lastMessagePreview', 'transcript', 'createdAt', 'updatedAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.title is string && data.title.size() >= 1 && data.title.size() <= 120
+        && data.rolePreset is string && data.rolePreset in ['mail-copilot', 'executive-brief', 'compliance-analyst', 'systems-architect']
+        && data.speedMode is string && data.speedMode in ['fast', 'general', 'deep']
+        && data.model is string && data.model.size() >= 1 && data.model.size() <= 64
+        && data.messagesCount is int && data.messagesCount >= 0 && data.messagesCount <= 100
+        && data.lastMessagePreview is string && data.lastMessagePreview.size() <= 300
+        && data.transcript is list && data.transcript.size() <= 40 && (data.transcript.size() == 0 || data.transcript[0] is map)
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidAnalyzedDocument(data) {
+      return data.keys().hasAll(['ownerId', 'fileName', 'mimeType', 'sizeBytes', 'documentType', 'summary', 'keyPoints', 'actionItems', 'createdAt'])
+        && data.keys().hasOnly(['ownerId', 'fileName', 'mimeType', 'sizeBytes', 'documentType', 'summary', 'keyPoints', 'actionItems', 'createdAt'])
+        && data.ownerId is string && data.ownerId.size() >= 1 && data.ownerId.size() <= 128 && data.ownerId == request.auth.uid
+        && data.fileName is string && data.fileName.size() >= 1 && data.fileName.size() <= 200
+        && data.mimeType is string && data.mimeType.size() >= 1 && data.mimeType.size() <= 120
+        && data.sizeBytes is int && data.sizeBytes >= 0 && data.sizeBytes <= 26214400
+        && data.documentType is string && data.documentType.size() >= 1 && data.documentType.size() <= 80
+        && data.summary is string && data.summary.size() >= 1 && data.summary.size() <= 4000
+        && data.keyPoints is list && data.keyPoints.size() <= 10 && (data.keyPoints.size() == 0 || data.keyPoints[0] is string)
+        && data.actionItems is list && data.actionItems.size() <= 8 && (data.actionItems.size() == 0 || data.actionItems[0] is string)
+        && data.createdAt is timestamp;
+    }
+
     // Users Collection (PII strictly isolated to owner or admin)
     match /users/{userId} {
       allow get: if isSignedIn() && isValidId(userId) && (isOwner(userId) || isAdmin());
@@ -254,6 +283,37 @@ service cloud.firestore {
         && incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if isAdmin() && isValidId(logId);
+    }
+
+    // Gemini AI Multi-Turn Chat Sessions Collection
+    match /aiChats/{chatId} {
+      allow get: if isSignedIn() && isValidId(chatId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdminEmail());
+      allow create: if isVerified() && isValidId(chatId)
+        && isValidAiChatSession(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerified() && isValidId(chatId) && isValidAiChatSession(incoming()) && (
+        isAdmin() || (
+          existing().ownerId == request.auth.uid
+          && incoming().ownerId == existing().ownerId
+          && incoming().createdAt == existing().createdAt
+          && incoming().updatedAt == request.time
+          && incoming().diff(existing()).affectedKeys().hasOnly(['title', 'rolePreset', 'speedMode', 'model', 'messagesCount', 'lastMessagePreview', 'transcript', 'updatedAt'])
+        )
+      );
+      allow delete: if isVerified() && isValidId(chatId) && (existing().ownerId == request.auth.uid || isAdmin());
+    }
+
+    // Gemini Analyzed Documents Collection (immutable summaries; owner can create/read/delete)
+    match /analyzedDocs/{docId} {
+      allow get: if isSignedIn() && isValidId(docId) && (existing().ownerId == request.auth.uid || isAdmin());
+      allow list: if isSignedIn() && (existing().ownerId == request.auth.uid || isAdminEmail());
+      allow create: if isVerified() && isValidId(docId)
+        && isValidAnalyzedDocument(incoming())
+        && incoming().createdAt == request.time;
+      allow update: if false;
+      allow delete: if isVerified() && isValidId(docId) && (existing().ownerId == request.auth.uid || isAdmin());
     }
 
     // Admins Registry (server-managed only)

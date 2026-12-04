@@ -2,13 +2,22 @@ import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { onAuthStateChanged, signInWithPopup, signOut, type User } from 'firebase/auth';
 import {
   collection,
+  deleteDoc,
   doc,
+  getDoc,
   onSnapshot,
   query,
   serverTimestamp,
   setDoc,
+  updateDoc,
   where,
 } from 'firebase/firestore';
+import type {
+  AiChatSessionRecord,
+  AnalyzedDocumentRecord,
+  ChatRolePresetId,
+  ChatSpeedMode,
+} from '../lib/aiCatalog';
 import {
   INITIAL_API_KEYS,
   INITIAL_AUDIT_LOGS,
@@ -103,7 +112,7 @@ function loadOfflineCache<T>(field: string, fallback: T): T {
   }
 }
 
-export function useWorkspace() {
+export function useWorkspace(portalToken = '') {
   const [prefs, setPrefs] = useState<StoredPrefs>(() => loadStoredPrefs());
   const [section, setSection] = useState<WorkspaceSection>('mail');
   const [activeFolder, setActiveFolder] = useState<MailFolder | 'all'>('inbox');
@@ -177,6 +186,8 @@ export function useWorkspace() {
   });
   const [agentAccountsLoading, setAgentAccountsLoading] = useState(false);
   const [agentAccountsError, setAgentAccountsError] = useState<string | null>(null);
+  const [aiChatSessions, setAiChatSessions] = useState<AiChatSessionRecord[]>([]);
+  const [analyzedDocuments, setAnalyzedDocuments] = useState<AnalyzedDocumentRecord[]>([]);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const showToast = useCallback((msg: string) => {
@@ -242,11 +253,14 @@ export function useWorkspace() {
   // Issue or refresh HS256 JWT token for /api/v1/* endpoints
   const refreshJwtToken = useCallback(
     async (email = currentUserEmail, name = currentUserName, uid?: string) => {
-      if (isOffline) return '';
+      if (isOffline || !portalToken) return '';
       try {
         const res = await fetch('/api/v1/auth/token', {
           method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
+          headers: {
+            'Content-Type': 'application/json',
+            'X-Portal-Token': portalToken,
+          },
           body: JSON.stringify({ email, name, uid }),
         });
         if (!res.ok) return '';
@@ -258,7 +272,7 @@ export function useWorkspace() {
         return '';
       }
     },
-    [currentUserEmail, currentUserName, isOffline]
+    [currentUserEmail, currentUserName, isOffline, portalToken]
   );
 
   // Hydrate live REST API state once JWT is acquired
@@ -335,11 +349,13 @@ export function useWorkspace() {
   }, [isOffline]);
 
   const refreshAgentAccounts = useCallback(async () => {
-    if (isOffline) return;
+    if (isOffline || !portalToken) return;
     setAgentAccountsLoading(true);
     setAgentAccountsError(null);
     try {
-      const res = await fetch('/api/v1/nylas/agents');
+      const headers: Record<string, string> = { 'X-Portal-Token': portalToken };
+      if (jwtToken) headers.Authorization = `Bearer ${jwtToken}`;
+      const res = await fetch('/api/v1/nylas/agents', { headers });
       const data = (await res.json().catch(() => ({}))) as {
         configured?: boolean;
         apiBase?: string;
@@ -385,7 +401,7 @@ export function useWorkspace() {
     } finally {
       setAgentAccountsLoading(false);
     }
-  }, [isOffline]);
+  }, [isOffline, jwtToken, portalToken]);
 
   const createAgentAccount = useCallback(
     async (input: { email: string; name?: string }): Promise<boolean> => {
@@ -531,7 +547,90 @@ export function useWorkspace() {
       }
     );
 
-    return () => unsub();
+    const qChats = query(collection(db, 'aiChats'), where('ownerId', '==', uid));
+    const unsubChats = onSnapshot(
+      qChats,
+      (snap) => {
+        const remoteChats: AiChatSessionRecord[] = snap.docs
+          .map((d) => {
+            const data = d.data();
+            const rawTranscript = Array.isArray(data.transcript) ? data.transcript : [];
+            return {
+              id: d.id,
+              ownerId: String(data.ownerId || uid),
+              title: String(data.title || 'Untitled conversation'),
+              rolePreset: (data.rolePreset as ChatRolePresetId) || 'mail-copilot',
+              speedMode: (data.speedMode as ChatSpeedMode) || 'general',
+              model: String(data.model || 'gemini-4-hydrogen'),
+              messagesCount: typeof data.messagesCount === 'number' ? data.messagesCount : rawTranscript.length,
+              lastMessagePreview: String(data.lastMessagePreview || ''),
+              transcript: rawTranscript
+                .filter((item: unknown): item is { role: 'user' | 'model'; text: string; timestamp: string } =>
+                  Boolean(item) && typeof item === 'object'
+                )
+                .map((item: { role?: unknown; text?: unknown; timestamp?: unknown }) => ({
+                  role: item.role === 'model' ? ('model' as const) : ('user' as const),
+                  text: String(item.text || ''),
+                  timestamp: String(item.timestamp || new Date().toISOString()),
+                })),
+              createdAt:
+                typeof data.createdAt?.toDate === 'function'
+                  ? data.createdAt.toDate().toISOString()
+                  : new Date().toISOString(),
+              updatedAt:
+                typeof data.updatedAt?.toDate === 'function'
+                  ? data.updatedAt.toDate().toISOString()
+                  : new Date().toISOString(),
+            };
+          })
+          .sort((a, b) => b.updatedAt.localeCompare(a.updatedAt));
+        setAiChatSessions(remoteChats);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'aiChats');
+      }
+    );
+
+    const qDocs = query(collection(db, 'analyzedDocs'), where('ownerId', '==', uid));
+    const unsubDocs = onSnapshot(
+      qDocs,
+      (snap) => {
+        const remoteDocs: AnalyzedDocumentRecord[] = snap.docs
+          .map((d) => {
+            const data = d.data();
+            return {
+              id: d.id,
+              ownerId: String(data.ownerId || uid),
+              fileName: String(data.fileName || 'document'),
+              mimeType: String(data.mimeType || 'application/pdf'),
+              sizeBytes: typeof data.sizeBytes === 'number' ? data.sizeBytes : 0,
+              documentType: String(data.documentType || 'Uploaded Document'),
+              summary: String(data.summary || ''),
+              keyPoints: Array.isArray(data.keyPoints)
+                ? data.keyPoints.filter((v): v is string => typeof v === 'string')
+                : [],
+              actionItems: Array.isArray(data.actionItems)
+                ? data.actionItems.filter((v): v is string => typeof v === 'string')
+                : [],
+              createdAt:
+                typeof data.createdAt?.toDate === 'function'
+                  ? data.createdAt.toDate().toISOString()
+                  : new Date().toISOString(),
+            };
+          })
+          .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+        setAnalyzedDocuments(remoteDocs);
+      },
+      (error) => {
+        handleFirestoreError(error, OperationType.LIST, 'analyzedDocs');
+      }
+    );
+
+    return () => {
+      unsub();
+      unsubChats();
+      unsubDocs();
+    };
   }, [authReady, firebaseUser]);
 
   // Real-time WebSocket connection for live chat & shared document editing
@@ -675,9 +774,16 @@ export function useWorkspace() {
       const user = result.user;
       const profileRef = doc(db, 'users', user.uid);
       try {
-        await setDoc(
-          profileRef,
-          {
+        const existingSnap = await getDoc(profileRef);
+        if (existingSnap.exists()) {
+          await updateDoc(profileRef, {
+            displayName: (user.displayName || 'Workspace User').slice(0, 120),
+            theme: prefs.theme,
+            density: prefs.density,
+            updatedAt: serverTimestamp(),
+          });
+        } else {
+          await setDoc(profileRef, {
             uid: user.uid,
             email: user.email || 'user@webmailclient.ai',
             displayName: (user.displayName || 'Workspace User').slice(0, 120),
@@ -687,13 +793,12 @@ export function useWorkspace() {
             publicKeyFingerprint: 'A4F8-92C1-7B03-E64D-19A2',
             createdAt: serverTimestamp(),
             updatedAt: serverTimestamp(),
-          },
-          { merge: true }
-        );
+          });
+        }
       } catch (err) {
         handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
       }
-      showToast(`Signed in as ${user.email}`);
+      showToast(`Signed in with Google as ${user.email}`);
     } catch (err) {
       setAuthError(err instanceof Error ? err.message : 'Google Sign-In was cancelled.');
     }
@@ -1449,6 +1554,158 @@ export function useWorkspace() {
     [currentUserName]
   );
 
+  const saveAiChatSession = useCallback(
+    async (input: {
+      id: string;
+      title: string;
+      rolePreset: ChatRolePresetId;
+      speedMode: ChatSpeedMode;
+      model: string;
+      transcript: Array<{ role: 'user' | 'model'; text: string; timestamp: string }>;
+    }) => {
+      const safeId = input.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || `chat_${Date.now()}`;
+      const boundedTranscript = input.transcript.slice(-40).map((t) => ({
+        role: t.role === 'model' ? ('model' as const) : ('user' as const),
+        text: t.text.slice(0, 6000),
+        timestamp: t.timestamp || new Date().toISOString(),
+      }));
+      const lastPreview = (boundedTranscript[boundedTranscript.length - 1]?.text || '')
+        .replace(/\s+/g, ' ')
+        .slice(0, 300);
+      const nowIso = new Date().toISOString();
+      const record: AiChatSessionRecord = {
+        id: safeId,
+        ownerId: firebaseUser?.uid || 'local',
+        title: (input.title || 'Gemini Conversation').trim().slice(0, 120) || 'Gemini Conversation',
+        rolePreset: input.rolePreset,
+        speedMode: input.speedMode,
+        model: input.model.slice(0, 64),
+        messagesCount: Math.min(100, boundedTranscript.length),
+        lastMessagePreview: lastPreview,
+        transcript: boundedTranscript,
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+
+      setAiChatSessions((prev) => {
+        const existing = prev.find((c) => c.id === safeId);
+        const merged = existing ? { ...record, createdAt: existing.createdAt } : record;
+        return [merged, ...prev.filter((c) => c.id !== safeId)];
+      });
+
+      if (firebaseUser && !isOffline) {
+        const ref = doc(db, 'aiChats', safeId);
+        try {
+          const snap = await getDoc(ref);
+          if (snap.exists()) {
+            await updateDoc(ref, {
+              title: record.title,
+              rolePreset: record.rolePreset,
+              speedMode: record.speedMode,
+              model: record.model,
+              messagesCount: record.messagesCount,
+              lastMessagePreview: record.lastMessagePreview,
+              transcript: record.transcript,
+              updatedAt: serverTimestamp(),
+            });
+          } else {
+            await setDoc(ref, {
+              ownerId: firebaseUser.uid,
+              title: record.title,
+              rolePreset: record.rolePreset,
+              speedMode: record.speedMode,
+              model: record.model,
+              messagesCount: record.messagesCount,
+              lastMessagePreview: record.lastMessagePreview,
+              transcript: record.transcript,
+              createdAt: serverTimestamp(),
+              updatedAt: serverTimestamp(),
+            });
+          }
+        } catch (err) {
+          handleFirestoreError(err, OperationType.WRITE, `aiChats/${safeId}`);
+        }
+      }
+    },
+    [firebaseUser, isOffline]
+  );
+
+  const deleteAiChatSession = useCallback(
+    async (chatId: string) => {
+      setAiChatSessions((prev) => prev.filter((c) => c.id !== chatId));
+      if (firebaseUser && !isOffline) {
+        try {
+          await deleteDoc(doc(db, 'aiChats', chatId));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `aiChats/${chatId}`);
+        }
+      }
+    },
+    [firebaseUser, isOffline]
+  );
+
+  const saveAnalyzedDocument = useCallback(
+    async (input: {
+      id: string;
+      fileName: string;
+      mimeType: string;
+      sizeBytes: number;
+      documentType: string;
+      summary: string;
+      keyPoints: string[];
+      actionItems: string[];
+    }) => {
+      const safeId = input.id.replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 128) || `doc_${Date.now()}`;
+      const record: AnalyzedDocumentRecord = {
+        id: safeId,
+        ownerId: firebaseUser?.uid || 'local',
+        fileName: (input.fileName || 'document').slice(0, 200),
+        mimeType: (input.mimeType || 'application/pdf').slice(0, 120),
+        sizeBytes: Math.max(0, Math.min(26214400, Math.floor(input.sizeBytes))),
+        documentType: (input.documentType || 'Uploaded Document').slice(0, 80),
+        summary: (input.summary || 'Summary unavailable').slice(0, 4000),
+        keyPoints: input.keyPoints.slice(0, 10).map((k) => k.slice(0, 500)),
+        actionItems: input.actionItems.slice(0, 8).map((a) => a.slice(0, 500)),
+        createdAt: new Date().toISOString(),
+      };
+
+      setAnalyzedDocuments((prev) => [record, ...prev.filter((d) => d.id !== safeId)]);
+
+      if (firebaseUser && !isOffline) {
+        try {
+          await setDoc(doc(db, 'analyzedDocs', safeId), {
+            ownerId: firebaseUser.uid,
+            fileName: record.fileName,
+            mimeType: record.mimeType,
+            sizeBytes: record.sizeBytes,
+            documentType: record.documentType,
+            summary: record.summary,
+            keyPoints: record.keyPoints,
+            actionItems: record.actionItems,
+            createdAt: serverTimestamp(),
+          });
+        } catch (err) {
+          handleFirestoreError(err, OperationType.CREATE, `analyzedDocs/${safeId}`);
+        }
+      }
+    },
+    [firebaseUser, isOffline]
+  );
+
+  const deleteAnalyzedDocument = useCallback(
+    async (docId: string) => {
+      setAnalyzedDocuments((prev) => prev.filter((d) => d.id !== docId));
+      if (firebaseUser && !isOffline) {
+        try {
+          await deleteDoc(doc(db, 'analyzedDocs', docId));
+        } catch (err) {
+          handleFirestoreError(err, OperationType.DELETE, `analyzedDocs/${docId}`);
+        }
+      }
+    },
+    [firebaseUser, isOffline]
+  );
+
   const folderCounts = useMemo(() => computeFolderCounts(messages), [messages]);
   const complianceReport = useMemo(
     () => generateComplianceReport({ messages, tasks, events, auditLogs }),
@@ -1530,6 +1787,12 @@ export function useWorkspace() {
     toggleStorageConnector,
     sendChatMessage,
     updateSharedDocument,
+    aiChatSessions,
+    analyzedDocuments,
+    saveAiChatSession,
+    deleteAiChatSession,
+    saveAnalyzedDocument,
+    deleteAnalyzedDocument,
     toastMessage,
   };
 }

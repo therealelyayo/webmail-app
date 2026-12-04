@@ -1,65 +1,76 @@
-import { useEffect, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { Menu, PenSquare, WifiOff } from 'lucide-react';
 import { AgentAccountsView } from './components/AgentAccountsView';
+import { AiAssistantView } from './components/AiAssistantView';
 import { ApiAuditView } from './components/ApiAuditView';
 import { ArchitectureView } from './components/ArchitectureView';
 import { CalendarTasksView } from './components/CalendarTasksView';
 import { CollaborationView } from './components/CollaborationView';
 import { ComposeModal } from './components/ComposeModal';
+import { DocumentAnalyzerView } from './components/DocumentAnalyzerView';
 import { ErrorBoundary } from './components/ErrorBoundary';
+import { LiveTranslatorView } from './components/LiveTranslatorView';
 import { MailWorkspace } from './components/MailWorkspace';
 import { NylasMailboxModal } from './components/NylasMailboxModal';
 import { OverviewDashboard } from './components/OverviewDashboard';
+import { PortalPasswordGate } from './components/PortalPasswordGate';
+import { PortalPasswordModal } from './components/PortalPasswordModal';
 import { ProductWebsite } from './components/ProductWebsite';
 import { Sidebar } from './components/Sidebar';
 import { useWorkspace } from './hooks/useWorkspace';
 import { resolveSiteMode, type SiteMode } from './lib/domains';
 
-function WorkspaceShell() {
-  const ws = useWorkspace();
-  const [siteMode, setSiteMode] = useState<SiteMode>(() =>
-    typeof window !== 'undefined'
-      ? resolveSiteMode(window.location.hostname, window.location.pathname, window.location.hash)
-      : 'portal'
-  );
+const PREFS_KEY = 'webmailclient_prefs_v1';
+
+function readInitialTheme(): 'light' | 'dark' {
+  try {
+    const raw = localStorage.getItem(PREFS_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as { theme?: string };
+      if (parsed.theme === 'dark') return 'dark';
+    }
+  } catch {
+    // ignore storage errors
+  }
+  return 'light';
+}
+
+interface UnlockedPortalProps {
+  portalToken: string;
+  envManaged: boolean;
+  initialSection?: 'mail' | 'agents' | 'api';
+  onPortalTokenChange: (token: string) => void;
+  onLockPortal: () => void;
+  onSwitchToWebsite: () => void;
+  onThemeSync: (theme: 'light' | 'dark') => void;
+}
+
+function UnlockedPortalWorkspace({
+  portalToken,
+  envManaged,
+  initialSection,
+  onPortalTokenChange,
+  onLockPortal,
+  onSwitchToWebsite,
+  onThemeSync,
+}: UnlockedPortalProps) {
+  const ws = useWorkspace(portalToken);
   const [composeOpen, setComposeOpen] = useState(false);
   const [nylasModalOpen, setNylasModalOpen] = useState(false);
+  const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
   useEffect(() => {
-    const onPopState = () => {
-      setSiteMode(resolveSiteMode(window.location.hostname, window.location.pathname, window.location.hash));
-    };
-    window.addEventListener('popstate', onPopState);
-    return () => window.removeEventListener('popstate', onPopState);
-  }, []);
-
-  const switchToWebsite = () => {
-    setSiteMode('website');
-    if (window.location.pathname !== '/website') {
-      window.history.pushState({}, '', '/website');
-    }
-  };
-
-  const switchToPortal = (initialSection?: 'mail' | 'agents' | 'api') => {
     if (initialSection) {
       ws.setSection(initialSection);
     }
-    setSiteMode('portal');
-    if (window.location.pathname === '/website') {
-      window.history.pushState({}, '', '/');
-    }
-  };
+    // Only apply initial section once on unlock mount
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialSection]);
 
-  if (siteMode === 'website') {
-    return (
-      <ProductWebsite
-        theme={ws.prefs.theme}
-        onToggleTheme={() => ws.setTheme(ws.prefs.theme === 'dark' ? 'light' : 'dark')}
-        onEnterPortal={switchToPortal}
-      />
-    );
-  }
+  useEffect(() => {
+    onThemeSync(ws.prefs.theme);
+  }, [ws.prefs.theme, onThemeSync]);
 
   const activeCustomRule =
     ws.smartRules.find((r) => r.id === ws.activeCustomRuleId) ?? null;
@@ -100,7 +111,8 @@ function WorkspaceShell() {
         isSignedIn={Boolean(ws.firebaseUser)}
         onSignIn={() => void ws.handleGoogleSignIn()}
         onSignOut={() => void ws.handleSignOut()}
-        onOpenProductWebsite={switchToWebsite}
+        onOpenProductWebsite={onSwitchToWebsite}
+        onOpenPortalPassword={() => setPasswordModalOpen(true)}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -220,6 +232,41 @@ function WorkspaceShell() {
           />
         )}
 
+        {ws.section === 'assistant' && (
+          <AiAssistantView
+            jwtToken={ws.jwtToken}
+            onRefreshJwt={() => ws.refreshJwtToken()}
+            isOffline={ws.isOffline}
+            isSignedIn={Boolean(ws.firebaseUser)}
+            onSignIn={() => void ws.handleGoogleSignIn()}
+            sessions={ws.aiChatSessions}
+            onSaveSession={ws.saveAiChatSession}
+            onDeleteSession={ws.deleteAiChatSession}
+            recentMessages={ws.messages}
+          />
+        )}
+
+        {ws.section === 'documents' && (
+          <DocumentAnalyzerView
+            jwtToken={ws.jwtToken}
+            onRefreshJwt={() => ws.refreshJwtToken()}
+            isOffline={ws.isOffline}
+            isSignedIn={Boolean(ws.firebaseUser)}
+            onSignIn={() => void ws.handleGoogleSignIn()}
+            savedDocuments={ws.analyzedDocuments}
+            onSaveDocument={ws.saveAnalyzedDocument}
+            onDeleteDocument={ws.deleteAnalyzedDocument}
+          />
+        )}
+
+        {ws.section === 'translate' && (
+          <LiveTranslatorView
+            jwtToken={ws.jwtToken}
+            onRefreshJwt={() => ws.refreshJwtToken()}
+            isOffline={ws.isOffline}
+          />
+        )}
+
         {ws.section === 'dashboard' && (
           <OverviewDashboard
             report={ws.complianceReport}
@@ -302,6 +349,18 @@ function WorkspaceShell() {
         onDisconnectMailbox={ws.disconnectNylasMailbox}
       />
 
+      <PortalPasswordModal
+        open={passwordModalOpen}
+        envManaged={envManaged}
+        portalToken={portalToken}
+        onClose={() => setPasswordModalOpen(false)}
+        onPasswordRotated={onPortalTokenChange}
+        onLockNow={() => {
+          setPasswordModalOpen(false);
+          onLockPortal();
+        }}
+      />
+
       {ws.toastMessage && (
         <div
           role="status"
@@ -315,10 +374,148 @@ function WorkspaceShell() {
   );
 }
 
+function AppShell() {
+  const [siteMode, setSiteMode] = useState<SiteMode>(() =>
+    typeof window !== 'undefined'
+      ? resolveSiteMode(window.location.hostname, window.location.pathname, window.location.hash)
+      : 'portal'
+  );
+  const [theme, setTheme] = useState<'light' | 'dark'>(() => readInitialTheme());
+  const [pendingSection, setPendingSection] = useState<'mail' | 'agents' | 'api' | undefined>(
+    undefined
+  );
+
+  // Portal unlock token held strictly in React memory (never persisted to localStorage/sessionStorage)
+  const [portalToken, setPortalToken] = useState<string>('');
+  const [portalStatusLoading, setPortalStatusLoading] = useState<boolean>(true);
+  const [passwordConfigured, setPasswordConfigured] = useState<boolean>(false);
+  const [envManaged, setEnvManaged] = useState<boolean>(false);
+
+  useEffect(() => {
+    document.documentElement.classList.toggle('dark', theme === 'dark');
+    try {
+      const raw = localStorage.getItem(PREFS_KEY);
+      const existing = raw ? (JSON.parse(raw) as Record<string, unknown>) : {};
+      localStorage.setItem(PREFS_KEY, JSON.stringify({ ...existing, theme }));
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setSiteMode(
+        resolveSiteMode(window.location.hostname, window.location.pathname, window.location.hash)
+      );
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const refreshPortalStatus = useCallback(async (tokenOverride?: string) => {
+    setPortalStatusLoading(true);
+    try {
+      const headers: Record<string, string> = {};
+      const activeToken = tokenOverride ?? portalToken;
+      if (activeToken) headers['X-Portal-Token'] = activeToken;
+      const res = await fetch('/api/v1/portal-auth/status', { headers });
+      if (res.ok) {
+        const json = (await res.json()) as {
+          passwordConfigured?: boolean;
+          envManaged?: boolean;
+          unlocked?: boolean;
+        };
+        setPasswordConfigured(Boolean(json.passwordConfigured));
+        setEnvManaged(Boolean(json.envManaged));
+        if (!json.unlocked && activeToken) {
+          setPortalToken('');
+        }
+      }
+    } catch {
+      // keep existing status
+    } finally {
+      setPortalStatusLoading(false);
+    }
+  }, [portalToken]);
+
+  useEffect(() => {
+    if (siteMode === 'portal' && !portalToken) {
+      void refreshPortalStatus('');
+    }
+  }, [siteMode, portalToken, refreshPortalStatus]);
+
+  const toggleTheme = useCallback(() => {
+    setTheme((prev) => (prev === 'dark' ? 'light' : 'dark'));
+  }, []);
+
+  const switchToWebsite = useCallback(() => {
+    setSiteMode('website');
+    if (window.location.pathname !== '/website') {
+      window.history.pushState({}, '', '/website');
+    }
+  }, []);
+
+  const switchToPortal = useCallback((initialSection?: 'mail' | 'agents' | 'api') => {
+    if (initialSection) {
+      setPendingSection(initialSection);
+    }
+    setSiteMode('portal');
+    if (window.location.pathname === '/website') {
+      window.history.pushState({}, '', '/');
+    }
+  }, []);
+
+  const handleLockPortal = useCallback(() => {
+    void fetch('/api/v1/portal-auth/lock', { method: 'POST' }).catch(() => undefined);
+    setPortalToken('');
+    setPasswordConfigured(true);
+  }, []);
+
+  if (siteMode === 'website') {
+    return (
+      <ProductWebsite
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onEnterPortal={switchToPortal}
+      />
+    );
+  }
+
+  if (!portalToken) {
+    return (
+      <PortalPasswordGate
+        loading={portalStatusLoading}
+        passwordConfigured={passwordConfigured}
+        envManaged={envManaged}
+        theme={theme}
+        onToggleTheme={toggleTheme}
+        onAuthenticated={({ portalToken: nextToken, envManaged: nextEnv }) => {
+          setPortalToken(nextToken);
+          setPasswordConfigured(true);
+          setEnvManaged(nextEnv);
+        }}
+        onOpenWebsite={switchToWebsite}
+      />
+    );
+  }
+
+  return (
+    <UnlockedPortalWorkspace
+      portalToken={portalToken}
+      envManaged={envManaged}
+      initialSection={pendingSection}
+      onPortalTokenChange={setPortalToken}
+      onLockPortal={handleLockPortal}
+      onSwitchToWebsite={switchToWebsite}
+      onThemeSync={setTheme}
+    />
+  );
+}
+
 export default function App() {
   return (
     <ErrorBoundary>
-      <WorkspaceShell />
+      <AppShell />
     </ErrorBoundary>
   );
 }
