@@ -683,6 +683,30 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       const subject = sanitizeString(req.body?.subject, 240);
       const body = sanitizeString(req.body?.body, 12000);
       const requestedGrantId = sanitizeString(req.body?.grantId, 128);
+      const customSenderName = sanitizeString(req.body?.senderName, 120).replace(/[\r\n]+/g, ' ').trim();
+      const rawCustomSenderEmail = sanitizeString(req.body?.senderEmail, 254).replace(/[\r\n]+/g, '').trim().toLowerCase();
+      const customSenderEmail = /^[^\s@,;<>"]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(rawCustomSenderEmail)
+        ? rawCustomSenderEmail
+        : '';
+
+      const sanitizeEmailList = (raw: unknown, maxCount = 100): string[] => {
+        if (!Array.isArray(raw)) return [];
+        const seen = new Set<string>();
+        const out: string[] = [];
+        for (const item of raw) {
+          const email = sanitizeString(item, 254).toLowerCase();
+          if (email && /^[^\s@,;<>"]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}$/.test(email) && !seen.has(email)) {
+            seen.add(email);
+            out.push(email);
+            if (out.length >= maxCount) break;
+          }
+        }
+        return out;
+      };
+
+      const ccRecipients = sanitizeEmailList(req.body?.ccRecipients, 100);
+      const bccRecipients = sanitizeEmailList(req.body?.bccRecipients, 100);
+      const isMailMergeBcc = Boolean(req.body?.isMailMergeBcc && bccRecipients.length > 0);
 
       const fieldErrors: Record<string, string> = {};
       if (!recipientEmail || !recipientEmail.includes('@')) fieldErrors.recipientEmail = 'Valid recipient email is required.';
@@ -697,18 +721,27 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         req.body?.folder === 'drafts' || req.body?.folder === 'inbox' ? req.body.folder : 'sent';
 
       let deliveredViaNylas = false;
-      let senderEmail = actor.email;
-      let senderName = actor.name;
+      let senderEmail = customSenderEmail || actor.email;
+      let senderName = customSenderName || actor.name;
+      let resolvedGrantId: string | undefined;
+      let resolvedMailboxEmail: string | undefined;
 
       if (requestedGrantId && folder !== 'drafts') {
         const mailbox = store.nylasMailboxes.find((m) => m.grantId === requestedGrantId);
         const nylasCfg = getNylasConfig();
         if (mailbox && nylasCfg.configured) {
+          const effectiveFromEmail = customSenderEmail || mailbox.email;
+          const effectiveFromName = customSenderName || mailbox.name || actor.name;
           const sendPayload = formatNylasSendPayload({
             recipientEmail,
+            fromEmail: effectiveFromEmail,
+            fromName: effectiveFromName,
+            cc: ccRecipients.map((email) => ({ email })),
+            bcc: bccRecipients.map((email) => ({ email })),
             subject,
             body,
-            replyToEmail: mailbox.email,
+            replyToEmail: effectiveFromEmail,
+            replyToName: effectiveFromName,
           });
           const nylasRes = await fetch(
             `${nylasCfg.apiBase}/v3/grants/${encodeURIComponent(mailbox.grantId)}/messages/send`,
@@ -732,8 +765,10 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
             });
           }
           deliveredViaNylas = true;
-          senderEmail = mailbox.email;
-          senderName = mailbox.name || actor.name;
+          senderEmail = effectiveFromEmail;
+          senderName = effectiveFromName;
+          resolvedGrantId = mailbox.grantId;
+          resolvedMailboxEmail = mailbox.email;
         }
       }
 
@@ -751,6 +786,10 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         senderName,
         senderEmail,
         recipientEmail,
+        ...(ccRecipients.length > 0 ? { ccRecipients } : {}),
+        ...(bccRecipients.length > 0 ? { bccRecipients } : {}),
+        ...(isMailMergeBcc ? { isMailMergeBcc: true } : {}),
+        ...(resolvedGrantId ? { grantId: resolvedGrantId, mailboxEmail: resolvedMailboxEmail } : {}),
         subject,
         preview: body.replace(/\s+/g, ' ').slice(0, 140),
         body,
@@ -780,7 +819,9 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       store.messages.unshift(message);
       recordAudit({
         actorEmail: senderEmail,
-        action: deliveredViaNylas
+        action: isMailMergeBcc
+          ? 'MAIL_MERGE_BCC_SENT'
+          : deliveredViaNylas
           ? 'NYLAS_MESSAGE_SENT'
           : matchedRuleName
           ? 'MESSAGE_SMART_FILTER_ROUTED'
@@ -1930,6 +1971,111 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         messages: store.messages,
         counts: computeFolderCounts(store.messages),
         syncedAt: new Date().toISOString(),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/nylas/search', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const queryText = sanitizeString(req.query.q, 200);
+      const rawScope = sanitizeString(req.query.scope, 24);
+      const scope = ['all', 'subject', 'sender', 'content'].includes(rawScope)
+        ? (rawScope as 'all' | 'subject' | 'sender' | 'content')
+        : 'all';
+
+      if (!queryText) {
+        res.json({
+          query: '',
+          grantsSearched: store.nylasMailboxes.length,
+          matchedGrants: [],
+          results: [],
+        });
+        return;
+      }
+
+      const cfg = getNylasConfig();
+      const discovered: EmailMessage[] = [];
+      const matchedGrantEmails = new Set<string>();
+
+      if (cfg.configured && store.nylasMailboxes.length > 0) {
+        await Promise.allSettled(
+          store.nylasMailboxes.map(async (mb) => {
+            const folderLookup = new Map((mb.folders || []).map((f) => [f.id, f]));
+            const params = new URLSearchParams({ limit: '15' });
+            if (scope === 'subject') {
+              params.set('subject', queryText);
+            } else if (scope === 'sender' && queryText.includes('@')) {
+              params.set('from', queryText);
+            } else {
+              params.set('search_query_native', queryText);
+            }
+
+            const fetchSearch = async (qs: URLSearchParams) =>
+              fetch(
+                `${cfg.apiBase}/v3/grants/${encodeURIComponent(mb.grantId)}/messages?${qs.toString()}`,
+                {
+                  headers: {
+                    Authorization: `Bearer ${cfg.apiKey}`,
+                    Accept: 'application/json',
+                  },
+                }
+              );
+
+            let nylasRes = await fetchSearch(params);
+            // Fallback for providers (e.g. IMAP) that do not support search_query_native
+            if (!nylasRes.ok && params.has('search_query_native')) {
+              const fallbackQs = new URLSearchParams({ limit: '15', subject: queryText });
+              nylasRes = await fetchSearch(fallbackQs);
+            }
+            if (!nylasRes.ok) return;
+
+            const payload = (await nylasRes.json().catch(() => ({}))) as { data?: NylasRawMessage[] };
+            const rows = Array.isArray(payload.data) ? payload.data : [];
+            for (const raw of rows) {
+              if (!raw?.id) continue;
+              const normalized = normalizeNylasMessage(
+                raw,
+                mb.grantId,
+                mb.email,
+                authReq.authUser!.sub,
+                folderLookup
+              );
+              discovered.push(normalized);
+              matchedGrantEmails.add(mb.email);
+            }
+          })
+        );
+
+        // Merge newly discovered historical matches into store.messages without duplicating
+        if (discovered.length > 0) {
+          const existingIds = new Set(store.messages.map((m) => m.id));
+          const fresh = discovered.filter((m) => !existingIds.has(m.id));
+          if (fresh.length > 0) {
+            store.messages = [...fresh, ...store.messages].slice(0, 400);
+          }
+        }
+      }
+
+      // Return combined matches across all grants + local store filtered by query & scope
+      const combined = filterMessages(store.messages, {
+        searchQuery: queryText,
+        searchScope: scope,
+        searchAllGrants: true,
+        searchAllFolders: true,
+      });
+
+      for (const m of combined) {
+        if (m.mailboxEmail) matchedGrantEmails.add(m.mailboxEmail);
+      }
+
+      res.json({
+        query: queryText,
+        grantsSearched: store.nylasMailboxes.length,
+        matchedGrants: Array.from(matchedGrantEmails),
+        results: combined,
       });
     } catch (err) {
       next(err);

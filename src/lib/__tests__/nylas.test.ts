@@ -152,11 +152,21 @@ test('mapNylasFoldersToMailFolder and formatNylasSendPayload handle standard mai
 
   const payload = formatNylasSendPayload({
     recipientEmail: 'bob@acme-corp.io',
+    fromEmail: 'alias@webmailclient.ai',
+    fromName: 'Ops Alias',
+    cc: [{ email: 'lead@acme-corp.io', name: 'Team Lead' }],
+    bcc: [
+      { email: 'alice@partner.io', name: 'Alice' },
+      { email: 'invalid-address' },
+    ],
     subject: 'Quarterly Update',
     body: 'Attached are the metrics.',
   });
   assert.equal(payload.subject, 'Quarterly Update');
+  assert.deepEqual(payload.from, [{ email: 'alias@webmailclient.ai', name: 'Ops Alias' }]);
   assert.deepEqual(payload.to, [{ email: 'bob@acme-corp.io' }]);
+  assert.deepEqual(payload.cc, [{ email: 'lead@acme-corp.io', name: 'Team Lead' }]);
+  assert.deepEqual(payload.bcc, [{ email: 'alice@partner.io', name: 'Alice' }]);
 });
 
 test('normalizeNylasGrant normalizes Nylas Agent Accounts and OAuth grants accurately', () => {

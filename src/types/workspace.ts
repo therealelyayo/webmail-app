@@ -31,6 +31,9 @@ export interface EmailMessage {
   senderEmail: string;
   senderAvatar?: string;
   recipientEmail: string;
+  ccRecipients?: string[];
+  bccRecipients?: string[];
+  isMailMergeBcc?: boolean;
   subject: string;
   preview: string;
   body: string;

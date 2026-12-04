@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from 'react';
+import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Menu, PenSquare, WifiOff } from 'lucide-react';
 import { AgentAccountsView } from './components/AgentAccountsView';
 import { AiAssistantView } from './components/AiAssistantView';
@@ -88,6 +88,19 @@ function UnlockedPortalWorkspace({
 
   const activeGrantFolder =
     activeGrantMailbox?.folders?.find((f) => f.id === ws.activeGrantFolderId) ?? null;
+
+  const recentContacts = useMemo(() => {
+    const seen = new Set<string>();
+    const list: { name: string; email: string }[] = [];
+    for (const msg of ws.messages) {
+      const email = (msg.senderEmail || '').trim().toLowerCase();
+      if (!email || !email.includes('@') || seen.has(email)) continue;
+      seen.add(email);
+      list.push({ name: msg.senderName || '', email });
+      if (list.length >= 25) break;
+    }
+    return list;
+  }, [ws.messages]);
 
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
@@ -201,6 +214,7 @@ function UnlockedPortalWorkspace({
           <MailWorkspace
             messages={ws.messages}
             smartRules={ws.smartRules}
+            connectedMailboxes={ws.connectedMailboxes}
             activeFolder={ws.activeFolder}
             activeSmartFolder={ws.activeSmartFolder}
             activeCustomRule={activeCustomRule}
@@ -217,6 +231,7 @@ function UnlockedPortalWorkspace({
             isOffline={ws.isOffline}
             syncingAll={ws.syncingAllMailboxes}
             onSyncAllNow={() => void ws.syncAllNylasMailboxes()}
+            onSearchAllGrants={ws.searchAcrossAllGrants}
             onUpdateMessage={(id, patch) => void ws.updateMessageState(id, patch)}
             onDeleteMessage={(id, options) => void ws.deleteMessage(id, options)}
             onRestoreFromTrash={(id) => void ws.restoreFromTrash(id)}
@@ -236,6 +251,8 @@ function UnlockedPortalWorkspace({
               setComposeDraft({
                 mode: 'draft',
                 recipientEmail: msg.recipientEmail,
+                cc: msg.ccRecipients?.join(', '),
+                bcc: msg.bccRecipients?.join(', '),
                 subject: msg.subject,
                 body: msg.body,
                 grantId: msg.grantId,
@@ -271,6 +288,10 @@ function UnlockedPortalWorkspace({
             onApplySmartFilters={ws.applySmartFilters}
             onOpenCompose={() => {
               setComposeDraft(null);
+              setComposeOpen(true);
+            }}
+            onOpenMailMerge={() => {
+              setComposeDraft({ mode: 'mail-merge-bcc' });
               setComposeOpen(true);
             }}
           />
@@ -425,9 +446,13 @@ function UnlockedPortalWorkspace({
         domains={ws.domains}
         connectedMailboxes={ws.connectedMailboxes}
         activeMailboxGrantId={ws.activeMailboxGrantId}
+        currentUserEmail={ws.currentUserEmail}
+        currentUserName={ws.currentUserName}
         defaultSignature={ws.prefs.defaultSignature}
+        recentContacts={recentContacts}
         initialDraft={composeDraft}
         isOffline={ws.isOffline}
+        onNotify={ws.showToast}
         onSend={ws.sendEmail}
       />
 

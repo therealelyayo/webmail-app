@@ -240,6 +240,7 @@ export interface MailFilterOptions {
   searchQuery?: string;
   searchScope?: SearchScope;
   searchAllFolders?: boolean;
+  searchAllGrants?: boolean;
   onlyUnread?: boolean;
   onlyEncrypted?: boolean;
   onlyStarred?: boolean;
@@ -251,13 +252,17 @@ export function filterMessages(messages: EmailMessage[], options: MailFilterOpti
   const q = (options.searchQuery || '').trim().toLowerCase();
   const scope: SearchScope = options.searchScope ?? 'all';
   const sortBy: MailSortOrder = options.sortBy ?? 'newest';
-  const ignoreFolderForGlobalSearch = Boolean(q && options.searchAllFolders);
+  const ignoreGrantForCrossGrantSearch = Boolean(q && options.searchAllGrants);
+  const ignoreFolderForGlobalSearch = Boolean(q && (options.searchAllFolders || options.searchAllGrants));
 
   return messages
     .filter((msg) => {
       if (ignoreFolderForGlobalSearch) {
         if (msg.folder === 'trash' && options.folder !== 'trash') return false;
-      } else if (options.grantId) {
+        if (!ignoreGrantForCrossGrantSearch && options.grantId && msg.grantId !== options.grantId) {
+          return false;
+        }
+      } else if (options.grantId && !ignoreGrantForCrossGrantSearch) {
         // Grant-scoped filtering (when user clicks a specific connected Nylas grant mailbox or one of its folders)
         if (msg.grantId !== options.grantId) return false;
         if (options.grantFolderId) {
@@ -298,11 +303,11 @@ export function filterMessages(messages: EmailMessage[], options: MailFilterOpti
         if (scope === 'subject') {
           hay = msg.subject;
         } else if (scope === 'sender') {
-          hay = `${msg.senderName} ${msg.senderEmail} ${msg.domain}`;
+          hay = `${msg.senderName} ${msg.senderEmail} ${msg.domain} ${msg.mailboxEmail || ''}`;
         } else if (scope === 'content') {
           hay = `${msg.preview} ${msg.body}`;
         } else {
-          hay = `${msg.subject} ${msg.senderName} ${msg.senderEmail} ${msg.recipientEmail} ${msg.preview} ${msg.body} ${msg.domain}`;
+          hay = `${msg.subject} ${msg.senderName} ${msg.senderEmail} ${msg.recipientEmail} ${msg.mailboxEmail || ''} ${(msg.bccRecipients || []).join(' ')} ${msg.preview} ${msg.body} ${msg.domain}`;
         }
         if (!hay.toLowerCase().includes(q)) return false;
       }

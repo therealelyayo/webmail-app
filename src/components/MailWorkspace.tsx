@@ -14,6 +14,8 @@ import {
   FileText,
   FolderInput,
   Forward,
+  Globe,
+  Loader2,
   Lock,
   Mail,
   MailOpen,
@@ -26,6 +28,7 @@ import {
   SlidersHorizontal,
   Star,
   Trash2,
+  Users,
   X,
 } from 'lucide-react';
 import {
@@ -52,6 +55,7 @@ import { SmartFilterDrawer, type CreateSmartFilterPayload } from './SmartFilterD
 interface MailWorkspaceProps {
   messages: EmailMessage[];
   smartRules: SmartFolderRule[];
+  connectedMailboxes: ConnectedMailbox[];
   activeFolder: MailFolder | 'all';
   activeSmartFolder: SmartFolderType | 'all';
   activeCustomRule: SmartFolderRule | null;
@@ -65,6 +69,10 @@ interface MailWorkspaceProps {
   isOffline: boolean;
   syncingAll: boolean;
   onSyncAllNow: () => void;
+  onSearchAllGrants: (
+    queryText: string,
+    scope: SearchScope
+  ) => Promise<{ grantsSearched: number; matchedGrants: string[]; resultCount: number }>;
   onUpdateMessage: (id: string, patch: Partial<Pick<EmailMessage, 'isRead' | 'isStarred' | 'folder'>>) => void;
   onDeleteMessage: (id: string, options?: { permanent?: boolean }) => void;
   onRestoreFromTrash: (id: string) => void;
@@ -84,6 +92,7 @@ interface MailWorkspaceProps {
   onDeleteSmartRule: (id: string) => Promise<void> | void;
   onApplySmartFilters: (ruleId?: string) => Promise<void> | void;
   onOpenCompose: () => void;
+  onOpenMailMerge: () => void;
 }
 
 function formatShortTime(iso: string): string {
@@ -126,6 +135,7 @@ const FOLDER_MOVE_OPTIONS: { value: MailFolder; label: string }[] = [
 export function MailWorkspace({
   messages,
   smartRules,
+  connectedMailboxes,
   activeFolder,
   activeSmartFolder,
   activeCustomRule,
@@ -139,6 +149,7 @@ export function MailWorkspace({
   isOffline,
   syncingAll,
   onSyncAllNow,
+  onSearchAllGrants,
   onUpdateMessage,
   onDeleteMessage,
   onRestoreFromTrash,
@@ -153,10 +164,17 @@ export function MailWorkspace({
   onDeleteSmartRule,
   onApplySmartFilters,
   onOpenCompose,
+  onOpenMailMerge,
 }: MailWorkspaceProps) {
   const [searchQuery, setSearchQuery] = useState('');
   const [searchScope, setSearchScope] = useState<SearchScope>('all');
   const [searchAllFolders, setSearchAllFolders] = useState(false);
+  const [searchAllGrants, setSearchAllGrants] = useState(true);
+  const [searchingRemoteGrants, setSearchingRemoteGrants] = useState(false);
+  const [remoteGrantMeta, setRemoteGrantMeta] = useState<{
+    grantsSearched: number;
+    matchedGrants: string[];
+  } | null>(null);
   const [sortBy, setSortBy] = useState<MailSortOrder>('newest');
   const [quickFilter, setQuickFilter] = useState<'all' | 'unread' | 'encrypted' | 'starred' | 'attachments'>('all');
   const [selectedId, setSelectedId] = useState<string>(messages[0]?.id || '');
@@ -177,6 +195,38 @@ export function MailWorkspace({
     [smartRules]
   );
 
+  // Live debounced search across all connected Nylas grants when searchAllGrants is enabled
+  useEffect(() => {
+    const trimmed = searchQuery.trim();
+    if (!trimmed || !searchAllGrants || isOffline || connectedMailboxes.length === 0) {
+      setSearchingRemoteGrants(false);
+      if (!trimmed) setRemoteGrantMeta(null);
+      return;
+    }
+
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      setSearchingRemoteGrants(true);
+      void onSearchAllGrants(trimmed, searchScope)
+        .then((meta) => {
+          if (!cancelled) {
+            setRemoteGrantMeta({
+              grantsSearched: meta.grantsSearched,
+              matchedGrants: meta.matchedGrants,
+            });
+          }
+        })
+        .finally(() => {
+          if (!cancelled) setSearchingRemoteGrants(false);
+        });
+    }, 380);
+
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [searchQuery, searchScope, searchAllGrants, isOffline, connectedMailboxes.length, onSearchAllGrants]);
+
   const visibleMessages = useMemo(
     () =>
       filterMessages(messages, {
@@ -189,6 +239,7 @@ export function MailWorkspace({
         searchQuery,
         searchScope,
         searchAllFolders,
+        searchAllGrants,
         onlyUnread: quickFilter === 'unread',
         onlyEncrypted: quickFilter === 'encrypted',
         onlyStarred: quickFilter === 'starred',
@@ -205,10 +256,19 @@ export function MailWorkspace({
       searchQuery,
       searchScope,
       searchAllFolders,
+      searchAllGrants,
       quickFilter,
       sortBy,
     ]
   );
+
+  const matchedGrantEmailsInView = useMemo(() => {
+    const set = new Set<string>();
+    for (const m of visibleMessages) {
+      if (m.mailboxEmail) set.add(m.mailboxEmail);
+    }
+    return Array.from(set);
+  }, [visibleMessages]);
 
   // Keep checkedIds constrained to currently visible messages
   const visibleIdSet = useMemo(() => new Set(visibleMessages.map((m) => m.id)), [visibleMessages]);
@@ -251,7 +311,9 @@ export function MailWorkspace({
     activeSmartFolder === 'all' &&
     activeFolder === 'trash';
 
-  const headingLabel = searchQuery.trim() && searchAllFolders
+  const headingLabel = searchQuery.trim() && searchAllGrants
+    ? 'All Grants Search'
+    : searchQuery.trim() && searchAllFolders
     ? 'All Mail Search'
     : activeGrantMailbox
     ? activeGrantFolder?.name || 'All Grant Mail'
@@ -399,7 +461,8 @@ export function MailWorkspace({
           <Search className="w-4 h-4 text-slate-400 absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
           <input
             ref={searchInputRef}
-            type="search"
+            type="text"
+            role="searchbox"
             aria-label="Search messages by subject, sender, or content"
             value={searchQuery}
             onChange={(e) => setSearchQuery(e.target.value)}
@@ -446,11 +509,36 @@ export function MailWorkspace({
           <option value="content">Content Only</option>
         </select>
 
+        {/* All Grants Cross-Mailbox Search Toggle */}
+        <button
+          type="button"
+          onClick={() => setSearchAllGrants((v) => !v)}
+          aria-pressed={searchAllGrants}
+          title="Search across every connected grant mailbox and local workspace"
+          className={`inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
+            searchAllGrants
+              ? 'bg-blue-50 dark:bg-blue-950/50 border-blue-200 dark:border-blue-800 text-blue-700 dark:text-blue-300'
+              : 'bg-white dark:bg-slate-900 border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+          }`}
+        >
+          {searchingRemoteGrants ? (
+            <Loader2 className="w-3.5 h-3.5 animate-spin shrink-0" />
+          ) : (
+            <Globe className="w-3.5 h-3.5 shrink-0" />
+          )}
+          All Grants
+          {connectedMailboxes.length > 0 && (
+            <span className="font-mono tabular-nums text-[11px] opacity-80">
+              {connectedMailboxes.length}
+            </span>
+          )}
+        </button>
+
         {/* Global Search Toggle */}
         <button
           type="button"
           onClick={() => setSearchAllFolders((v) => !v)}
-          aria-pressed={searchAllFolders}
+          aria-pressed={searchAllFolders || searchAllGrants}
           title="Search across all non-trash folders instead of only the current folder"
           className={`px-2.5 py-1.5 text-xs font-medium rounded-lg border transition-colors whitespace-nowrap ${
             searchAllFolders
@@ -477,8 +565,18 @@ export function MailWorkspace({
           </select>
         </div>
 
-        {/* Right Controls: Sync & Smart Filters */}
+        {/* Right Controls: Mail Merge BCC, Sync & Smart Filters */}
         <div className="flex items-center gap-1.5 ml-auto shrink-0">
+          <button
+            type="button"
+            onClick={onOpenMailMerge}
+            title="Send a bulk Mail Merge with hidden BCC recipients"
+            className="inline-flex items-center gap-1.5 px-2.5 py-1.5 text-xs font-medium text-blue-700 dark:text-blue-300 bg-blue-50/80 dark:bg-blue-950/40 border border-blue-200 dark:border-blue-800 hover:bg-blue-100/70 dark:hover:bg-blue-900/50 rounded-lg transition-colors whitespace-nowrap"
+          >
+            <Users className="w-3.5 h-3.5 shrink-0" />
+            Mail Merge (BCC)
+          </button>
+
           <button
             type="button"
             onClick={onSyncAllNow}
@@ -668,7 +766,33 @@ export function MailWorkspace({
               </div>
             )}
 
-            {activeGrantMailbox && (
+            {searchQuery.trim() && searchAllGrants && (
+              <div
+                role="status"
+                className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200/80 dark:border-blue-900/60 text-xs text-blue-800 dark:text-blue-300"
+              >
+                <span className="inline-flex items-center gap-1.5 truncate">
+                  {searchingRemoteGrants ? (
+                    <Loader2 className="w-3 h-3 animate-spin shrink-0" />
+                  ) : (
+                    <Globe className="w-3 h-3 shrink-0" />
+                  )}
+                  {searchingRemoteGrants
+                    ? `Searching live across ${connectedMailboxes.length || 1} grants...`
+                    : `Searched ${Math.max(connectedMailboxes.length, remoteGrantMeta?.grantsSearched ?? 0)} grants · ${matchedGrantEmailsInView.length > 0 ? `${matchedGrantEmailsInView.length} grant${matchedGrantEmailsInView.length === 1 ? '' : 's'} matched` : `${visibleMessages.length} matches`}`}
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setSearchQuery('')}
+                  aria-label="Clear all grants search"
+                  className="p-0.5 text-blue-700 dark:text-blue-400 hover:text-blue-900 shrink-0"
+                >
+                  <X className="w-3.5 h-3.5" />
+                </button>
+              </div>
+            )}
+
+            {activeGrantMailbox && !(searchQuery.trim() && searchAllGrants) && (
               <div className="flex items-center justify-between gap-2 px-2.5 py-1.5 rounded-md bg-blue-50/80 dark:bg-blue-950/30 border border-blue-200/80 dark:border-blue-900/60 text-xs">
                 <span className="text-blue-800 dark:text-blue-300 truncate">
                   {activeGrantMailbox.email}
@@ -856,6 +980,14 @@ export function MailWorkspace({
                               <span className="inline-flex items-center gap-1 text-emerald-700 dark:text-emerald-400 font-medium">
                                 <Lock className="w-3 h-3" />
                                 E2EE
+                              </span>
+                              <span aria-hidden="true">·</span>
+                            </>
+                          )}
+                          {msg.bccRecipients && msg.bccRecipients.length > 0 && (
+                            <>
+                              <span className="text-indigo-700 dark:text-indigo-400 font-medium whitespace-nowrap">
+                                {msg.isMailMergeBcc ? `Merge BCC · ${msg.bccRecipients.length}` : `BCC · ${msg.bccRecipients.length}`}
                               </span>
                               <span aria-hidden="true">·</span>
                             </>
@@ -1172,6 +1304,20 @@ export function MailWorkspace({
                             {new Date(selectedMessage.createdAt).toLocaleString()}
                           </span>
                         </div>
+                        {selectedMessage.ccRecipients && selectedMessage.ccRecipients.length > 0 && (
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-all">
+                            <span className="font-medium text-slate-600 dark:text-slate-300">CC:</span>{' '}
+                            {selectedMessage.ccRecipients.join(', ')}
+                          </div>
+                        )}
+                        {selectedMessage.bccRecipients && selectedMessage.bccRecipients.length > 0 && (
+                          <div className="text-xs text-slate-500 dark:text-slate-400 mt-0.5 break-all">
+                            <span className="font-medium text-indigo-700 dark:text-indigo-400">
+                              {selectedMessage.isMailMergeBcc ? 'Mail Merge BCC' : 'BCC'} ({selectedMessage.bccRecipients.length}):
+                            </span>{' '}
+                            {selectedMessage.bccRecipients.join(', ')}
+                          </div>
+                        )}
                       </div>
                     </div>
                   </div>

@@ -929,6 +929,52 @@ export function useWorkspace(portalToken = '') {
     [isOffline, jwtToken, refreshJwtToken, showToast]
   );
 
+  const searchAcrossAllGrants = useCallback(
+    async (
+      queryText: string,
+      scope: 'all' | 'subject' | 'sender' | 'content' = 'all'
+    ): Promise<{ grantsSearched: number; matchedGrants: string[]; resultCount: number }> => {
+      const cleaned = queryText.trim();
+      if (!cleaned || isOffline) {
+        return { grantsSearched: connectedMailboxes.length, matchedGrants: [], resultCount: 0 };
+      }
+      const token = jwtToken || (await refreshJwtToken());
+      if (!token) {
+        return { grantsSearched: connectedMailboxes.length, matchedGrants: [], resultCount: 0 };
+      }
+      try {
+        const params = new URLSearchParams({ q: cleaned, scope });
+        const res = await fetch(`/api/v1/nylas/search?${params.toString()}`, {
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) {
+          return { grantsSearched: connectedMailboxes.length, matchedGrants: [], resultCount: 0 };
+        }
+        const json = (await res.json().catch(() => ({}))) as {
+          grantsSearched?: number;
+          matchedGrants?: string[];
+          results?: EmailMessage[];
+        };
+        const found = Array.isArray(json.results) ? json.results : [];
+        if (found.length > 0) {
+          setMessages((prev) => {
+            const existing = new Set(prev.map((m) => m.id));
+            const newlyDiscovered = found.filter((m) => !existing.has(m.id));
+            return newlyDiscovered.length > 0 ? [...newlyDiscovered, ...prev] : prev;
+          });
+        }
+        return {
+          grantsSearched: typeof json.grantsSearched === 'number' ? json.grantsSearched : connectedMailboxes.length,
+          matchedGrants: Array.isArray(json.matchedGrants) ? json.matchedGrants : [],
+          resultCount: found.length,
+        };
+      } catch {
+        return { grantsSearched: connectedMailboxes.length, matchedGrants: [], resultCount: 0 };
+      }
+    },
+    [connectedMailboxes.length, isOffline, jwtToken, refreshJwtToken]
+  );
+
   // Automatic polling across all connected grant mailboxes & all folders (default: every 5 seconds)
   useEffect(() => {
     if (isOffline || !jwtToken || !prefs.autoSyncEnabled || connectedMailboxes.length === 0) {
@@ -1078,13 +1124,19 @@ export function useWorkspace(portalToken = '') {
   const sendEmail = useCallback(
     async (input: {
       recipientEmail: string;
+      ccRecipients?: string[];
+      bccRecipients?: string[];
+      isMailMergeBcc?: boolean;
       subject: string;
       body: string;
       isEncrypted: boolean;
       passphrase?: string;
+      senderName?: string;
+      senderEmail?: string;
       senderDomain?: string;
       grantId?: string;
       folder?: 'sent' | 'drafts';
+      silentToast?: boolean;
     }) => {
       const folder = input.folder ?? 'sent';
       let encryptedPayload = '';
@@ -1101,9 +1153,20 @@ export function useWorkspace(portalToken = '') {
         keyFingerprint = envelope.keyFingerprint;
       }
 
-      const senderEmail = input.senderDomain
-        ? `${currentUserName.toLowerCase().split(' ')[0]}@${input.senderDomain}`
-        : currentUserEmail;
+      const selectedGrant = input.grantId
+        ? connectedMailboxes.find((m) => m.grantId === input.grantId)
+        : undefined;
+      const cleanedSenderEmail = input.senderEmail?.trim().toLowerCase();
+      const cleanedSenderName = input.senderName?.trim();
+      const senderEmail =
+        cleanedSenderEmail && cleanedSenderEmail.includes('@')
+          ? cleanedSenderEmail
+          : selectedGrant
+          ? selectedGrant.email
+          : input.senderDomain
+          ? `${currentUserName.toLowerCase().split(' ')[0]}@${input.senderDomain}`
+          : currentUserEmail;
+      const senderName = cleanedSenderName || selectedGrant?.name || currentUserName;
 
       const classification = classifyMessage({
         subject: input.subject,
@@ -1112,13 +1175,21 @@ export function useWorkspace(portalToken = '') {
         isEncrypted: input.isEncrypted,
       });
 
+      const ccRecipients = Array.isArray(input.ccRecipients) ? input.ccRecipients.filter(Boolean) : [];
+      const bccRecipients = Array.isArray(input.bccRecipients) ? input.bccRecipients.filter(Boolean) : [];
+      const isMailMergeBcc = Boolean(input.isMailMergeBcc && bccRecipients.length > 0);
+
       const nowIso = new Date().toISOString();
       const localMsg: EmailMessage = {
         id: `msg-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         ownerId: firebaseUser?.uid || 'demo-user',
-        senderName: currentUserName,
+        senderName,
         senderEmail,
         recipientEmail: input.recipientEmail.trim(),
+        ...(ccRecipients.length > 0 ? { ccRecipients } : {}),
+        ...(bccRecipients.length > 0 ? { bccRecipients } : {}),
+        ...(isMailMergeBcc ? { isMailMergeBcc: true } : {}),
+        ...(selectedGrant ? { grantId: selectedGrant.grantId, mailboxEmail: selectedGrant.email } : {}),
         subject: input.subject.trim(),
         preview: input.body.replace(/\s+/g, ' ').slice(0, 140),
         body: input.body,
@@ -1150,11 +1221,13 @@ export function useWorkspace(portalToken = '') {
 
       if (isOffline) {
         setOfflineQueue((prev) => [localMsg, ...prev]);
-        showToast('Saved to offline outbox. Will deliver automatically when reconnected.');
+        if (!input.silentToast) {
+          showToast('Saved to offline outbox. Will deliver automatically when reconnected.');
+        }
         return localMsg;
       }
 
-      // Sync to Express JWT API
+      // Sync to Express JWT API (and forward to Nylas v3 when a grantId is specified)
       if (jwtToken) {
         try {
           const res = await fetch('/api/v1/messages', {
@@ -1165,20 +1238,27 @@ export function useWorkspace(portalToken = '') {
             },
             body: JSON.stringify({
               recipientEmail: localMsg.recipientEmail,
+              senderName: localMsg.senderName,
+              senderEmail: localMsg.senderEmail,
+              ccRecipients: ccRecipients.length > 0 ? ccRecipients : undefined,
+              bccRecipients: bccRecipients.length > 0 ? bccRecipients : undefined,
+              isMailMergeBcc: isMailMergeBcc || undefined,
               subject: localMsg.subject,
               body: localMsg.body,
               isEncrypted: localMsg.isEncrypted,
               encryptedPayload: localMsg.encryptedPayload,
               iv: localMsg.iv,
               keyFingerprint: localMsg.keyFingerprint,
-              grantId: input.grantId || activeMailboxGrantId || undefined,
+              grantId: input.grantId || undefined,
               folder,
             }),
           });
           if (res.ok) {
             const json = (await res.json()) as { data: EmailMessage };
             setMessages((prev) => prev.map((m) => (m.id === localMsg.id ? json.data : m)));
-            void hydrateFromApi(jwtToken);
+            if (!input.silentToast) {
+              void hydrateFromApi(jwtToken);
+            }
           }
         } catch {
           // keep optimistic local state
@@ -1215,18 +1295,22 @@ export function useWorkspace(portalToken = '') {
         }
       }
 
-      showToast(
-        routedRuleName
-          ? `Message routed to ${localMsg.folder} by Smart Filter "${routedRuleName}".`
-          : folder === 'drafts'
-          ? 'Encrypted draft saved.'
-          : input.isEncrypted
-          ? 'Encrypted message sealed with AES-256-GCM and sent.'
-          : 'Message sent.'
-      );
+      if (!input.silentToast) {
+        showToast(
+          isMailMergeBcc
+            ? `Mail merge sent via BCC to ${bccRecipients.length} ${bccRecipients.length === 1 ? 'recipient' : 'recipients'}.`
+            : routedRuleName
+            ? `Message routed to ${localMsg.folder} by Smart Filter "${routedRuleName}".`
+            : folder === 'drafts'
+            ? 'Encrypted draft saved.'
+            : input.isEncrypted
+            ? 'Encrypted message sealed with AES-256-GCM and sent.'
+            : 'Message sent.'
+        );
+      }
       return localMsg;
     },
-    [currentUserEmail, currentUserName, firebaseUser, hydrateFromApi, isOffline, jwtToken, showToast, smartRules]
+    [connectedMailboxes, currentUserEmail, currentUserName, firebaseUser, hydrateFromApi, isOffline, jwtToken, showToast, smartRules]
   );
 
   const updateMessageState = useCallback(
@@ -1919,6 +2003,7 @@ export function useWorkspace(portalToken = '') {
     connectNylasMailbox,
     syncNylasMailbox,
     syncAllNylasMailboxes,
+    searchAcrossAllGrants,
     syncingAllMailboxes,
     lastSyncAllAt,
     disconnectNylasMailbox,
@@ -1974,5 +2059,6 @@ export function useWorkspace(portalToken = '') {
     saveAnalyzedDocument,
     deleteAnalyzedDocument,
     toastMessage,
+    showToast,
   };
 }

@@ -390,21 +390,53 @@ export function normalizeNylasMessage(
 export function formatNylasSendPayload(input: {
   recipientEmail: string;
   recipientName?: string;
+  fromEmail?: string;
+  fromName?: string;
+  cc?: Array<{ email: string; name?: string }>;
+  bcc?: Array<{ email: string; name?: string }>;
   subject: string;
   body: string;
   replyToEmail?: string;
+  replyToName?: string;
 }) {
+  const cleanHeaderText = (val?: string, maxLen = 120) =>
+    (val || '').replace(/[\r\n]+/g, ' ').trim().slice(0, maxLen);
+
+  const cleanParticipants = (list?: Array<{ email: string; name?: string }>) =>
+    (list || [])
+      .map((p) => {
+        const email = cleanHeaderText(p.email, 254);
+        const name = cleanHeaderText(p.name, 120);
+        return {
+          email,
+          ...(name ? { name } : {}),
+        };
+      })
+      .filter((p) => p.email.includes('@') && p.email.length <= 254);
+
+  const cc = cleanParticipants(input.cc);
+  const bcc = cleanParticipants(input.bcc);
+  const fromEmail = cleanHeaderText(input.fromEmail, 254);
+  const fromName = cleanHeaderText(input.fromName, 120);
+  const replyToEmail = cleanHeaderText(input.replyToEmail, 254);
+  const replyToName = cleanHeaderText(input.replyToName, 120);
+
   return {
-    subject: input.subject.trim().slice(0, 240),
+    subject: cleanHeaderText(input.subject, 240),
     body: input.body,
+    ...(fromEmail && fromEmail.includes('@')
+      ? { from: [{ email: fromEmail, ...(fromName ? { name: fromName } : {}) }] }
+      : {}),
     to: [
       {
-        email: input.recipientEmail.trim(),
-        ...(input.recipientName ? { name: input.recipientName.trim() } : {}),
+        email: cleanHeaderText(input.recipientEmail, 254),
+        ...(input.recipientName ? { name: cleanHeaderText(input.recipientName, 120) } : {}),
       },
     ],
-    ...(input.replyToEmail
-      ? { reply_to: [{ email: input.replyToEmail.trim() }] }
+    ...(cc.length > 0 ? { cc } : {}),
+    ...(bcc.length > 0 ? { bcc } : {}),
+    ...(replyToEmail && replyToEmail.includes('@')
+      ? { reply_to: [{ email: replyToEmail, ...(replyToName ? { name: replyToName } : {}) }] }
       : {}),
   };
 }

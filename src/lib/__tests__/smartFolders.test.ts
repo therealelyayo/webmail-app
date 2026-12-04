@@ -291,6 +291,24 @@ test('filterMessages supports per-grant and per-grant-folder filtering', () => {
   });
   assert.equal(onlyArchive.length, 1);
   assert.equal(onlyArchive[0].id, 'g1-archive');
+
+  // Searching within grant-1 only does not return grant-2 messages
+  const singleGrantSearch = filterMessages(grantMessages, {
+    grantId: 'grant-1',
+    searchQuery: 'Roadmap',
+    searchAllFolders: true,
+    searchAllGrants: false,
+  });
+  assert.equal(singleGrantSearch.length, 0);
+
+  // Enabling searchAllGrants spans grant-1 and grant-2 seamlessly
+  const allGrantsSearch = filterMessages(grantMessages, {
+    grantId: 'grant-1',
+    searchQuery: 'Roadmap',
+    searchAllGrants: true,
+  });
+  assert.equal(allGrantsSearch.length, 1);
+  assert.equal(allGrantsSearch[0].id, 'g2-sent');
 });
 
 test('filterMessages supports scoped search (subject, sender, content), all-folder search, attachments, and sorting', () => {
