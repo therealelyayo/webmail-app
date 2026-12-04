@@ -1,16 +1,34 @@
 version: "3.9"
 
 services:
+  caddy:
+    image: caddy:2-alpine
+    ports:
+      - "80:80"
+      - "443:443"
+      - "443:443/udp"
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy_data:/data
+      - caddy_config:/config
+    depends_on:
+      - webmailclient
+    restart: unless-stopped
+
   webmailclient:
     build:
       context: .
       dockerfile: Dockerfile
-    ports:
-      - "3000:3000"
+    expose:
+      - "8080"
     environment:
       NODE_ENV: production
-      PORT: "3000"
+      PORT: "8080"
+      APP_URL: "${APP_URL:-https://portal.webmailclient.ai}"
       JWT_SECRET: "${JWT_SECRET}"
+      NYLAS_CLIENT_ID: "${NYLAS_CLIENT_ID}"
+      NYLAS_API_KEY: "${NYLAS_API_KEY}"
+      NYLAS_API_URI: "${NYLAS_API_URI:-https://api.us.nylas.com}"
       POSTGRES_HOST: postgres
       POSTGRES_DB: webmailclient
       POSTGRES_USER: "${POSTGRES_USER:-wmc_app}"
@@ -49,3 +67,5 @@ services:
 
 volumes:
   pgdata:
+  caddy_data:
+  caddy_config:

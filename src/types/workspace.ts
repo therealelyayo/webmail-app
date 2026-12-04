@@ -5,6 +5,7 @@ export type TaskStatus = 'todo' | 'in_progress' | 'done' | 'archived';
 export type TaskPriority = 'high' | 'medium' | 'low';
 export type WorkspaceSection =
   | 'mail'
+  | 'agents'
   | 'dashboard'
   | 'calendar'
   | 'collaboration'
@@ -173,6 +174,20 @@ export interface ConnectedMailbox {
   connectedAt: string;
   lastSyncedAt?: string;
   messageCount?: number;
+}
+
+export interface NylasAgentAccount {
+  grantId: string;
+  email: string;
+  name: string;
+  provider: string;
+  grantStatus: 'valid' | 'invalid' | 'unknown';
+  isAgentAccount: boolean;
+  createdAt: string;
+  updatedAt?: string;
+  lastSyncedAt?: string;
+  messageCount?: number;
+  scopes?: string[];
 }
 
 export interface NylasStatusResponse {

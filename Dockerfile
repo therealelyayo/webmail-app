@@ -1,5 +1,6 @@
 # Multi-stage Cloud Run production Dockerfile for webmailclient.ai
 FROM node:22-alpine AS builder
+ENV npm_config_legacy_peer_deps=true
 WORKDIR /app
 COPY package*.json ./
 RUN if [ -f package-lock.json ]; then npm ci; else npm install; fi
@@ -7,6 +8,7 @@ COPY . .
 RUN npm run build
 
 FROM node:22-alpine AS runner
+ENV npm_config_legacy_peer_deps=true
 WORKDIR /app
 ENV NODE_ENV=production
 ENV PORT=8080

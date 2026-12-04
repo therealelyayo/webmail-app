@@ -1,10 +1,13 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildNylasAgentAccountPayload,
   buildNylasAuthUrl,
+  filterNylasAgentAccounts,
   formatNylasSendPayload,
   getNylasCallbackUrl,
   mapNylasFoldersToMailFolder,
+  normalizeNylasGrant,
   normalizeNylasMessage,
   resolveNylasApiBase,
   stripHtmlToPlainText,
@@ -93,4 +96,51 @@ test('mapNylasFoldersToMailFolder and formatNylasSendPayload handle standard mai
   });
   assert.equal(payload.subject, 'Quarterly Update');
   assert.deepEqual(payload.to, [{ email: 'bob@acme-corp.io' }]);
+});
+
+test('normalizeNylasGrant normalizes Nylas Agent Accounts and OAuth grants accurately', () => {
+  const agent = normalizeNylasGrant({
+    id: 'grant_agent_01',
+    provider: 'nylas',
+    grant_status: 'valid',
+    email: 'triage@acme.nylas.email',
+    name: 'Triage Agent',
+    created_at: 1733270400,
+  });
+  assert.equal(agent.grantId, 'grant_agent_01');
+  assert.equal(agent.isAgentAccount, true);
+  assert.equal(agent.grantStatus, 'valid');
+  assert.equal(agent.name, 'Triage Agent');
+
+  const oauth = normalizeNylasGrant({
+    id: 'grant_google_02',
+    provider: 'google',
+    grant_status: 'valid',
+    email: 'elena@webmailclient.ai',
+  });
+  assert.equal(oauth.isAgentAccount, false);
+  assert.equal(oauth.provider, 'google');
+});
+
+test('buildNylasAgentAccountPayload validates email and produces Nylas custom connect payload', () => {
+  const payload = buildNylasAgentAccountPayload({
+    email: '  Support@Acme.nylas.email ',
+    name: 'Support Agent',
+  });
+  assert.deepEqual(payload, {
+    provider: 'nylas',
+    name: 'Support Agent',
+    settings: { email: 'support@acme.nylas.email' },
+  });
+  assert.throws(() => buildNylasAgentAccountPayload({ email: 'not-an-email' }), /valid agent email/);
+});
+
+test('filterNylasAgentAccounts filters by email, name, and grant kind', () => {
+  const accounts = [
+    normalizeNylasGrant({ id: 'g1', provider: 'nylas', email: 'ops@app.nylas.email', name: 'Ops Bot', grant_status: 'valid' }),
+    normalizeNylasGrant({ id: 'g2', provider: 'google', email: 'alice@company.com', name: 'Alice', grant_status: 'valid' }),
+  ];
+  assert.equal(filterNylasAgentAccounts(accounts, 'ops', 'all').length, 1);
+  assert.equal(filterNylasAgentAccounts(accounts, '', 'agent').length, 1);
+  assert.equal(filterNylasAgentAccounts(accounts, '', 'oauth').length, 1);
 });

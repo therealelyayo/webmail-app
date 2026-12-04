@@ -41,6 +41,7 @@ import type {
   DashboardWidgetsConfig,
   EmailMessage,
   MailFolder,
+  NylasAgentAccount,
   NylasProvider,
   NylasStatusResponse,
   PresenceUser,
@@ -167,6 +168,15 @@ export function useWorkspace() {
   const [activeMailboxGrantId, setActiveMailboxGrantId] = useState<string | null>(null);
   const [nylasLoading, setNylasLoading] = useState(false);
   const [nylasError, setNylasError] = useState<string | null>(null);
+  const [agentAccounts, setAgentAccounts] = useState<NylasAgentAccount[]>([]);
+  const [agentAccountsSummary, setAgentAccountsSummary] = useState({
+    totalGrants: 0,
+    agentAccounts: 0,
+    oauthGrants: 0,
+    syncedMessages: 0,
+  });
+  const [agentAccountsLoading, setAgentAccountsLoading] = useState(false);
+  const [agentAccountsError, setAgentAccountsError] = useState<string | null>(null);
 
   const [toastMessage, setToastMessage] = useState<string | null>(null);
   const showToast = useCallback((msg: string) => {
@@ -324,9 +334,144 @@ export function useWorkspace() {
     }
   }, [isOffline]);
 
+  const refreshAgentAccounts = useCallback(async () => {
+    if (isOffline) return;
+    setAgentAccountsLoading(true);
+    setAgentAccountsError(null);
+    try {
+      const res = await fetch('/api/v1/nylas/agents');
+      const data = (await res.json().catch(() => ({}))) as {
+        configured?: boolean;
+        apiBase?: string;
+        accounts?: NylasAgentAccount[];
+        mailboxes?: ConnectedMailbox[];
+        summary?: {
+          totalGrants: number;
+          agentAccounts: number;
+          oauthGrants: number;
+          syncedMessages: number;
+        };
+        detail?: string;
+      };
+      if (typeof data.configured === 'boolean') {
+        setNylasConfigured(data.configured);
+      }
+      if (data.apiBase) {
+        setNylasApiBase(data.apiBase);
+      }
+      if (!res.ok) {
+        setAgentAccountsError(data.detail || 'Unable to load Nylas Agent Accounts.');
+        return;
+      }
+      if (Array.isArray(data.accounts)) {
+        setAgentAccounts(data.accounts);
+      }
+      if (data.summary) {
+        setAgentAccountsSummary(data.summary);
+      }
+      if (Array.isArray(data.mailboxes) && data.mailboxes.length > 0) {
+        setConnectedMailboxes(data.mailboxes);
+        setActiveMailboxGrantId((prev) =>
+          prev && data.mailboxes!.some((m) => m.grantId === prev)
+            ? prev
+            : data.mailboxes![0]?.grantId ?? null
+        );
+      }
+      if (data.configured === false && data.detail) {
+        setAgentAccountsError(data.detail);
+      }
+    } catch {
+      setAgentAccountsError('Network error while loading Nylas Agent Accounts.');
+    } finally {
+      setAgentAccountsLoading(false);
+    }
+  }, [isOffline]);
+
+  const createAgentAccount = useCallback(
+    async (input: { email: string; name?: string }): Promise<boolean> => {
+      if (isOffline) {
+        showToast('Disable offline mode before creating a Nylas Agent Account.');
+        return false;
+      }
+      const token = jwtToken || (await refreshJwtToken());
+      if (!token) return false;
+      setAgentAccountsError(null);
+      try {
+        const res = await fetch('/api/v1/nylas/agents', {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${token}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(input),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          data?: NylasAgentAccount;
+          mailbox?: ConnectedMailbox;
+          detail?: string;
+        };
+        if (!res.ok || !json.data) {
+          setAgentAccountsError(json.detail || 'Failed to create Nylas Agent Account.');
+          return false;
+        }
+        setAgentAccounts((prev) => [json.data!, ...prev.filter((a) => a.grantId !== json.data!.grantId)]);
+        setAgentAccountsSummary((prev) => ({
+          ...prev,
+          totalGrants: prev.totalGrants + 1,
+          agentAccounts: prev.agentAccounts + (json.data!.isAgentAccount ? 1 : 0),
+        }));
+        if (json.mailbox) {
+          setConnectedMailboxes((prev) => [
+            json.mailbox!,
+            ...prev.filter((m) => m.grantId !== json.mailbox!.grantId),
+          ]);
+          setActiveMailboxGrantId(json.mailbox.grantId);
+        }
+        showToast(`Created Nylas agent account ${json.data.email}.`);
+        return true;
+      } catch {
+        setAgentAccountsError('Network error while creating Nylas Agent Account.');
+        return false;
+      }
+    },
+    [isOffline, jwtToken, refreshJwtToken, showToast]
+  );
+
+  const deleteAgentAccount = useCallback(
+    async (grantId: string) => {
+      if (isOffline) {
+        showToast('Disable offline mode before deleting a Nylas Agent Account.');
+        return;
+      }
+      const token = jwtToken || (await refreshJwtToken());
+      if (!token) return;
+      setAgentAccountsError(null);
+      try {
+        const res = await fetch(`/api/v1/nylas/agents/${encodeURIComponent(grantId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok && res.status !== 204) {
+          const json = (await res.json().catch(() => ({}))) as { detail?: string };
+          setAgentAccountsError(json.detail || 'Failed to delete Nylas Agent Account.');
+          return;
+        }
+        setAgentAccounts((prev) => prev.filter((a) => a.grantId !== grantId));
+        setConnectedMailboxes((prev) => prev.filter((m) => m.grantId !== grantId));
+        setActiveMailboxGrantId((prev) => (prev === grantId ? null : prev));
+        showToast('Deleted Nylas agent account.');
+        void refreshAgentAccounts();
+      } catch {
+        setAgentAccountsError('Network error while deleting Nylas Agent Account.');
+      }
+    },
+    [isOffline, jwtToken, refreshJwtToken, refreshAgentAccounts, showToast]
+  );
+
   useEffect(() => {
     void fetchNylasStatus();
-  }, [fetchNylasStatus]);
+    void refreshAgentAccounts();
+  }, [fetchNylasStatus, refreshAgentAccounts]);
 
   useEffect(() => {
     if (!authReady) return;
@@ -614,13 +759,21 @@ export function useWorkspace() {
         if (loginHint) params.set('loginHint', loginHint);
         const res = await fetch(`/api/v1/nylas/auth-url?${params.toString()}`);
         const json = (await res.json().catch(() => ({}))) as {
-          url?: string;
+          configured?: boolean;
+          url?: string | null;
+          callbackUrl?: string;
           detail?: string;
         };
+        if (typeof json.configured === 'boolean') {
+          setNylasConfigured(json.configured);
+        }
+        if (json.callbackUrl) {
+          setNylasCallbackUrl(json.callbackUrl);
+        }
         if (!res.ok || !json.url) {
           setNylasError(
             json.detail ||
-              'Configure NYLAS_CLIENT_ID and NYLAS_API_KEY in server secrets before connecting.'
+              'Configure NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets before connecting.'
           );
           return;
         }
@@ -1334,6 +1487,13 @@ export function useWorkspace() {
     connectNylasMailbox,
     syncNylasMailbox,
     disconnectNylasMailbox,
+    agentAccounts,
+    agentAccountsSummary,
+    agentAccountsLoading,
+    agentAccountsError,
+    refreshAgentAccounts,
+    createAgentAccount,
+    deleteAgentAccount,
     jwtToken,
     jwtIssuedAt,
     refreshJwtToken,

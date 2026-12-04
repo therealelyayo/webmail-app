@@ -110,3 +110,53 @@ spec:
       port: 80
       targetPort: 3000
   type: ClusterIP
+---
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: webmailclient-ingress
+  namespace: webmailclient-prod
+  annotations:
+    cert-manager.io/cluster-issuer: letsencrypt-prod
+    nginx.ingress.kubernetes.io/ssl-redirect: "true"
+    nginx.ingress.kubernetes.io/proxy-read-timeout: "3600"
+    nginx.ingress.kubernetes.io/proxy-send-timeout: "3600"
+spec:
+  ingressClassName: nginx
+  tls:
+    - hosts:
+        - webmailclient.ai
+        - www.webmailclient.ai
+        - portal.webmailclient.ai
+      secretName: webmailclient-tls
+  rules:
+    - host: webmailclient.ai
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: webmailclient-svc
+                port:
+                  number: 80
+    - host: www.webmailclient.ai
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: webmailclient-svc
+                port:
+                  number: 80
+    - host: portal.webmailclient.ai
+      http:
+        paths:
+          - path: /
+            pathType: Prefix
+            backend:
+              service:
+                name: webmailclient-svc
+                port:
+                  number: 80

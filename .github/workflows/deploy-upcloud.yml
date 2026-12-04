@@ -1,0 +1,71 @@
+name: Deploy to UpCloud (REST API v1.3)
+
+on:
+  workflow_dispatch:
+    inputs:
+      zone:
+        description: UpCloud deployment zone
+        required: true
+        default: fi-hel1
+        type: choice
+        options:
+          - fi-hel1
+          - fi-hel2
+          - de-fra1
+          - nl-ams1
+          - uk-lon1
+          - us-nyc1
+          - us-chi1
+          - us-sjo1
+          - sg-sin1
+      plan:
+        description: UpCloud server plan
+        required: true
+        default: 1xCPU-2GB
+        type: choice
+        options:
+          - 1xCPU-1GB
+          - 1xCPU-2GB
+          - 2xCPU-4GB
+          - 4xCPU-8GB
+      dry_run:
+        description: Validate API payload without provisioning a server
+        required: false
+        default: false
+        type: boolean
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+
+      - name: Install dependencies
+        run: if [ -f package-lock.json ]; then npm ci; else npm install; fi
+
+      - name: Run tests and production build check
+        run: |
+          npm test
+          npm run build
+
+      - name: Provision & deploy to UpCloud via REST API v1.3
+        env:
+          UPCLOUD_TOKEN: ${{ secrets.UPCLOUD_TOKEN }}
+          UPCLOUD_SSH_KEY: ${{ secrets.UPCLOUD_SSH_KEY }}
+          UPCLOUD_ZONE: ${{ inputs.zone }}
+          UPCLOUD_PLAN: ${{ inputs.plan }}
+          UPCLOUD_REPO_URL: https://github.com/${{ github.repository }}.git
+          UPCLOUD_REPO_BRANCH: ${{ github.ref_name }}
+          UPCLOUD_DRY_RUN: ${{ inputs.dry_run }}
+          APP_URL: ${{ secrets.APP_URL }}
+          NYLAS_CLIENT_ID: ${{ secrets.NYLAS_CLIENT_ID }}
+          NYLAS_API_KEY: ${{ secrets.NYLAS_API_KEY }}
+          NYLAS_API_URI: ${{ secrets.NYLAS_API_URI }}
+          JWT_SECRET: ${{ secrets.JWT_SECRET }}
+        run: npm run deploy:upcloud

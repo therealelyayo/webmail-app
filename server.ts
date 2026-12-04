@@ -24,11 +24,14 @@ import {
 import { extractBearerToken, signWorkspaceToken, verifyWorkspaceToken, type WorkspaceJwtPayload } from './src/lib/jwt.ts';
 import {
   ALLOWED_NYLAS_PROVIDERS,
+  buildNylasAgentAccountPayload,
   buildNylasAuthUrl,
   formatNylasSendPayload,
   getNylasCallbackUrl,
+  normalizeNylasGrant,
   normalizeNylasMessage,
   resolveNylasApiBase,
+  type NylasRawGrant,
   type NylasRawMessage,
 } from './src/lib/nylas.ts';
 import {
@@ -39,6 +42,17 @@ import {
   filterMessages,
 } from './src/lib/smartFolders.ts';
 import { formatAuditLogsCsv, generateComplianceReport } from './src/lib/reporting.ts';
+import {
+  buildUpCloudAuthHeader,
+  buildUpCloudCloudInit,
+  buildUpCloudCreateServerPayload,
+  extractPublicIpv4,
+  selectUbuntuTemplateUuid,
+  UPCLOUD_API_BASE,
+  validateUpCloudZone,
+  type UpCloudServerResponse,
+  type UpCloudStorageTemplate,
+} from './src/lib/upcloud.ts';
 import { OPENAPI_SPEC } from './src/server/openapi.ts';
 import type {
   ApiKeyRecord,
@@ -902,12 +916,14 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       const loginHint = typeof req.query.loginHint === 'string' ? sanitizeString(req.query.loginHint, 254) : undefined;
 
       if (!cfg.configured) {
-        throw new ApiError({
-          status: 503,
-          code: 'NYLAS_NOT_CONFIGURED',
-          title: 'Nylas Credentials Not Configured',
+        res.status(200).json({
+          configured: false,
+          url: null,
+          callbackUrl: cfg.callbackUrl,
+          provider,
           detail: `Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets and register ${cfg.callbackUrl} as an Authorized Redirect URI in the Nylas Dashboard.`,
         });
+        return;
       }
 
       pruneExpiredNylasStates();
@@ -937,7 +953,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         requestId: authReq.requestId,
       });
 
-      res.json({ url, state, callbackUrl: cfg.callbackUrl, provider });
+      res.json({ configured: true, url, state, callbackUrl: cfg.callbackUrl, provider });
     } catch (err) {
       next(err);
     }
@@ -1137,7 +1153,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       const cfg = getNylasConfig();
       if (!cfg.configured) {
         throw new ApiError({
-          status: 503,
+          status: 400,
           code: 'NYLAS_NOT_CONFIGURED',
           title: 'Nylas Credentials Not Configured',
           detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets before syncing mailboxes.',
@@ -1232,6 +1248,833 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     }
   });
 
+  // --- Nylas v3 Agent Accounts & Grants Management Endpoints ---
+
+  app.get('/api/v1/nylas/agents', async (_req: Request, res: Response, next: NextFunction) => {
+    try {
+      const cfg = getNylasConfig();
+      if (!cfg.configured) {
+        res.status(200).json({
+          configured: false,
+          apiBase: cfg.apiBase,
+          accounts: [],
+          mailboxes: store.nylasMailboxes,
+          summary: {
+            totalGrants: 0,
+            agentAccounts: 0,
+            oauthGrants: 0,
+            syncedMessages: store.messages.filter((m) => m.id.startsWith('nylas-')).length,
+          },
+          detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets to manage Nylas Agent Accounts.',
+        });
+        return;
+      }
+
+      const grantsRes = await fetch(`${cfg.apiBase}/v3/grants?limit=50`, {
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          Accept: 'application/json',
+        },
+      });
+      const grantsJson = (await grantsRes.json().catch(() => ({}))) as {
+        data?: NylasRawGrant[];
+        error?: { message?: string; type?: string };
+      };
+
+      if (!grantsRes.ok) {
+        throw new ApiError({
+          status: 502,
+          code: 'NYLAS_GRANTS_LIST_FAILED',
+          title: 'Unable to Load Nylas Agent Accounts',
+          detail: grantsJson.error?.message || `Nylas /v3/grants returned HTTP ${grantsRes.status}.`,
+        });
+      }
+
+      const rawGrants = Array.isArray(grantsJson.data) ? grantsJson.data : [];
+      const accounts = rawGrants.map((g) => {
+        const normalized = normalizeNylasGrant(g);
+        const existingMb = store.nylasMailboxes.find((m) => m.grantId === normalized.grantId);
+        if (existingMb) {
+          normalized.lastSyncedAt = existingMb.lastSyncedAt;
+          normalized.messageCount = existingMb.messageCount;
+        } else {
+          store.nylasMailboxes.push({
+            grantId: normalized.grantId,
+            email: normalized.email,
+            provider: normalized.provider,
+            name: normalized.name,
+            status: normalized.grantStatus === 'invalid' ? 'error' : 'connected',
+            connectedAt: normalized.createdAt,
+          });
+        }
+        return normalized;
+      });
+
+      const agentAccountsCount = accounts.filter((a) => a.isAgentAccount).length;
+      res.json({
+        configured: true,
+        apiBase: cfg.apiBase,
+        accounts,
+        mailboxes: store.nylasMailboxes,
+        summary: {
+          totalGrants: accounts.length,
+          agentAccounts: agentAccountsCount,
+          oauthGrants: accounts.length - agentAccountsCount,
+          syncedMessages: store.messages.filter((m) => m.id.startsWith('nylas-')).length,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/nylas/agents', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const cfg = getNylasConfig();
+      if (!cfg.configured) {
+        throw new ApiError({
+          status: 400,
+          code: 'NYLAS_NOT_CONFIGURED',
+          title: 'Nylas Credentials Not Configured',
+          detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets before creating Agent Accounts.',
+        });
+      }
+
+      const email = sanitizeString(req.body?.email, 254);
+      const name = sanitizeString(req.body?.name, 120);
+      let payload;
+      try {
+        payload = buildNylasAgentAccountPayload({ email, name });
+      } catch (e) {
+        throw new ValidationError(e instanceof Error ? e.message : 'Invalid agent account input.', {
+          email: 'Provide a valid email on a verified Nylas domain',
+        });
+      }
+
+      const createRes = await fetch(`${cfg.apiBase}/v3/connect/custom`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+
+      const createJson = (await createRes.json().catch(() => ({}))) as {
+        data?: NylasRawGrant;
+        error?: { message?: string; type?: string };
+      };
+
+      if (!createRes.ok || !createJson.data?.id) {
+        throw new ApiError({
+          status: createRes.status >= 400 && createRes.status < 500 ? createRes.status : 502,
+          code: createJson.error?.type || 'NYLAS_AGENT_CREATE_FAILED',
+          title: 'Could Not Create Agent Account',
+          detail:
+            createJson.error?.message ||
+            `Nylas /v3/connect/custom returned HTTP ${createRes.status}. Ensure the domain is verified in your Nylas Dashboard.`,
+        });
+      }
+
+      const account = normalizeNylasGrant({
+        ...createJson.data,
+        email: createJson.data.email || payload.settings.email,
+        name: createJson.data.name || payload.name,
+        provider: createJson.data.provider || 'nylas',
+      });
+
+      const mailbox: ConnectedMailbox = {
+        grantId: account.grantId,
+        email: account.email,
+        provider: account.provider,
+        name: account.name,
+        status: 'connected',
+        connectedAt: account.createdAt,
+      };
+      const existingIdx = store.nylasMailboxes.findIndex((m) => m.grantId === mailbox.grantId);
+      if (existingIdx >= 0) {
+        store.nylasMailboxes[existingIdx] = mailbox;
+      } else {
+        store.nylasMailboxes.unshift(mailbox);
+      }
+
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'NYLAS_AGENT_ACCOUNT_CREATED',
+        resource: `/api/v1/nylas/agents/${account.grantId}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({ data: account, mailbox });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/v1/nylas/agents/:grantId', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const grantId = sanitizeString(req.params.grantId, 128);
+      if (!/^[a-zA-Z0-9_-]+$/.test(grantId)) {
+        throw new ValidationError('Invalid Nylas grant identifier.');
+      }
+
+      const cfg = getNylasConfig();
+      if (!cfg.configured) {
+        throw new ApiError({
+          status: 400,
+          code: 'NYLAS_NOT_CONFIGURED',
+          title: 'Nylas Credentials Not Configured',
+          detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets.',
+        });
+      }
+
+      const delRes = await fetch(`${cfg.apiBase}/v3/grants/${encodeURIComponent(grantId)}`, {
+        method: 'DELETE',
+        headers: {
+          Authorization: `Bearer ${cfg.apiKey}`,
+          Accept: 'application/json',
+        },
+      });
+
+      if (!delRes.ok && delRes.status !== 404) {
+        const errJson = (await delRes.json().catch(() => ({}))) as { error?: { message?: string } };
+        throw new ApiError({
+          status: 502,
+          code: 'NYLAS_AGENT_DELETE_FAILED',
+          title: 'Could Not Delete Agent Account',
+          detail: errJson.error?.message || `Nylas DELETE /v3/grants/${grantId} returned HTTP ${delRes.status}.`,
+        });
+      }
+
+      store.nylasMailboxes = store.nylasMailboxes.filter((m) => m.grantId !== grantId);
+
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'NYLAS_AGENT_ACCOUNT_DELETED',
+        resource: `/api/v1/nylas/agents/${grantId}`,
+        method: 'DELETE',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(204).end();
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/deploy/upcloud/status', (_req: Request, res: Response) => {
+    const token = (process.env.UPCLOUD_TOKEN || '').trim();
+    const username = (process.env.UPCLOUD_USERNAME || '').trim();
+    const password = (process.env.UPCLOUD_PASSWORD || '').trim();
+    const sshKey = (process.env.UPCLOUD_SSH_KEY || '').trim();
+    const hasAuth = Boolean((token && token !== 'MY_UPCLOUD_TOKEN') || (username && password));
+    const hasSshKey = Boolean(sshKey);
+    res.json({
+      configured: hasAuth,
+      hasAuth,
+      hasSshKey,
+      zone: (process.env.UPCLOUD_ZONE || 'fi-hel1').trim(),
+      plan: (process.env.UPCLOUD_PLAN || '1xCPU-2GB').trim(),
+      repoUrl: (process.env.UPCLOUD_REPO_URL || 'https://github.com/therealelyayo/webmail-app.git').trim(),
+    });
+  });
+
+  app.post('/api/v1/deploy/upcloud', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      if (authReq.authUser?.role !== 'admin') {
+        throw new ApiError({
+          status: 403,
+          code: 'FORBIDDEN',
+          title: 'Admin Role Required',
+          detail: 'Only workspace administrators may provision UpCloud servers.',
+        });
+      }
+
+      const token = (process.env.UPCLOUD_TOKEN || '').trim();
+      const username = (process.env.UPCLOUD_USERNAME || '').trim();
+      const password = (process.env.UPCLOUD_PASSWORD || '').trim();
+      const sshPublicKey = (process.env.UPCLOUD_SSH_KEY || '').trim() || undefined;
+      const hasAuth = Boolean((token && token !== 'MY_UPCLOUD_TOKEN') || (username && password));
+      if (!hasAuth) {
+        res.status(200).json({
+          configured: false,
+          hasAuth,
+          hasSshKey: Boolean(sshPublicKey),
+          detail:
+            'Set UPCLOUD_TOKEN (or UPCLOUD_USERNAME + UPCLOUD_PASSWORD) in AI Studio Secrets before provisioning an UpCloud server.',
+        });
+        return;
+      }
+
+      const authHeader = buildUpCloudAuthHeader({ token, username, password });
+      const zone = validateUpCloudZone(
+        typeof req.body?.zone === 'string' ? req.body.zone : process.env.UPCLOUD_ZONE || 'fi-hel1'
+      );
+      const plan = sanitizeString(req.body?.plan || process.env.UPCLOUD_PLAN || '1xCPU-2GB', 40);
+      const title = sanitizeString(req.body?.title || process.env.UPCLOUD_TITLE || 'webmailclient-ai', 64);
+      const hostname = sanitizeString(
+        req.body?.hostname || process.env.UPCLOUD_HOSTNAME || 'webmailclient.upcloud.host',
+        64
+      );
+      const repoUrl = sanitizeString(
+        req.body?.repoUrl || process.env.UPCLOUD_REPO_URL || 'https://github.com/therealelyayo/webmail-app.git',
+        240
+      );
+      const branch = sanitizeString(req.body?.branch || process.env.UPCLOUD_REPO_BRANCH || 'main', 80);
+      const forceNew = Boolean(req.body?.forceNew);
+
+      // Idempotency guard: check if a server with the same title already exists
+      if (!forceNew) {
+        const listRes = await fetch(`${UPCLOUD_API_BASE}/server`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (listRes.ok) {
+          const listJson = (await listRes.json()) as {
+            servers?: { server?: Array<{ uuid?: string; title?: string; state?: string; zone?: string }> };
+          };
+          const existing = (listJson.servers?.server || []).find(
+            (s) => s.title === title && s.uuid
+          );
+          if (existing?.uuid) {
+            const detailRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(existing.uuid)}`, {
+              headers: { Authorization: authHeader, Accept: 'application/json' },
+            });
+            const details = detailRes.ok
+              ? ((await detailRes.json()) as UpCloudServerResponse)
+              : { server: existing };
+            const publicIp = extractPublicIpv4(details);
+            res.status(200).json({
+              configured: true,
+              reusedExisting: true,
+              uuid: existing.uuid,
+              title: details.server?.title || title,
+              zone: details.server?.zone || zone,
+              plan,
+              state: details.server?.state || existing.state || 'unknown',
+              publicIp,
+              appUrl: publicIp ? `http://${publicIp}` : null,
+              healthUrl: publicIp ? `http://${publicIp}/api/v1/health` : null,
+              nylasCallbackUrl: publicIp ? `http://${publicIp}/api/v1/nylas/callback` : null,
+            });
+            return;
+          }
+        }
+      }
+
+      let templateUuid = (process.env.UPCLOUD_TEMPLATE_UUID || '').trim();
+      if (!templateUuid) {
+        const tplRes = await fetch(`${UPCLOUD_API_BASE}/storage/template`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (!tplRes.ok) {
+          throw new ApiError({
+            status: 502,
+            code: 'UPCLOUD_TEMPLATE_LOOKUP_FAILED',
+            title: 'UpCloud API Request Failed',
+            detail: `UpCloud /1.3/storage/template returned HTTP ${tplRes.status}. Verify your UpCloud API token permissions.`,
+          });
+        }
+        const tplJson = (await tplRes.json()) as {
+          storages?: { storage?: UpCloudStorageTemplate[] };
+        };
+        templateUuid = selectUbuntuTemplateUuid(tplJson.storages?.storage || []);
+      }
+
+      // Do not inherit AI Studio's preview APP_URL; let UpCloud auto-detect its own public IP unless custom UPCLOUD_APP_URL is provided
+      const customAppUrl = (process.env.UPCLOUD_APP_URL || '').trim() || undefined;
+      const userData = buildUpCloudCloudInit({
+        repoUrl,
+        branch,
+        appUrl: customAppUrl,
+        nylasClientId: process.env.NYLAS_CLIENT_ID,
+        nylasApiKey: process.env.NYLAS_API_KEY,
+        nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
+        jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
+        hostPort: 80,
+        containerPort: 8080,
+      });
+
+      const payload = buildUpCloudCreateServerPayload({
+        zone,
+        title,
+        hostname,
+        plan,
+        templateUuid,
+        sshPublicKey,
+        userData,
+      });
+
+      const createRes = await fetch(`${UPCLOUD_API_BASE}/server`, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(payload),
+      });
+      const created = (await createRes.json().catch(() => ({}))) as UpCloudServerResponse;
+      if (!createRes.ok || !created.server?.uuid) {
+        throw new ApiError({
+          status: 502,
+          code: created.error?.error_code || 'UPCLOUD_PROVISION_FAILED',
+          title: 'UpCloud Server Provisioning Failed',
+          detail: created.error?.error_message || `UpCloud /1.3/server returned HTTP ${createRes.status}.`,
+        });
+      }
+
+      const uuid = created.server.uuid;
+      let latest = created;
+      const startedAt = Date.now();
+      while (latest.server?.state !== 'started' && Date.now() - startedAt < 120_000) {
+        await new Promise((r) => setTimeout(r, 4000));
+        const pollRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(uuid)}`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (pollRes.ok) {
+          latest = (await pollRes.json()) as UpCloudServerResponse;
+        }
+      }
+
+      const publicIp = extractPublicIpv4(latest);
+      recordAudit({
+        actorEmail: authReq.authUser.email,
+        action: 'UPCLOUD_SERVER_PROVISIONED',
+        resource: `/api/v1/deploy/upcloud/${uuid}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({
+        configured: true,
+        reusedExisting: false,
+        uuid,
+        title: latest.server?.title || title,
+        zone: latest.server?.zone || zone,
+        plan,
+        state: latest.server?.state || 'maintenance',
+        publicIp,
+        appUrl: 'https://portal.webmailclient.ai',
+        websiteUrl: 'https://webmailclient.ai',
+        healthUrl: publicIp ? `http://${publicIp}:8080/api/v1/health` : null,
+        nylasCallbackUrl: 'https://portal.webmailclient.ai/api/v1/nylas/callback',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/deploy/upcloud/redeploy', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      if (authReq.authUser?.role !== 'admin') {
+        throw new ApiError({
+          status: 403,
+          code: 'FORBIDDEN',
+          title: 'Admin Role Required',
+          detail: 'Only workspace administrators may redeploy UpCloud servers.',
+        });
+      }
+
+      const token = (process.env.UPCLOUD_TOKEN || '').trim();
+      const username = (process.env.UPCLOUD_USERNAME || '').trim();
+      const password = (process.env.UPCLOUD_PASSWORD || '').trim();
+      const sshPublicKey = (process.env.UPCLOUD_SSH_KEY || '').trim() || undefined;
+      const hasAuth = Boolean((token && token !== 'MY_UPCLOUD_TOKEN') || (username && password));
+      if (!hasAuth) {
+        res.status(200).json({
+          configured: false,
+          detail:
+            'Set UPCLOUD_TOKEN (or UPCLOUD_USERNAME + UPCLOUD_PASSWORD) in AI Studio Secrets before redeploying.',
+        });
+        return;
+      }
+
+      const authHeader = buildUpCloudAuthHeader({ token, username, password });
+      const requestedUuid = sanitizeString(req.body?.uuid, 64);
+      const zone = validateUpCloudZone(
+        typeof req.body?.zone === 'string' ? req.body.zone : process.env.UPCLOUD_ZONE || 'uk-lon1'
+      );
+      const requestedPlan = sanitizeString(req.body?.plan || process.env.UPCLOUD_PLAN || '2xCPU-4GB', 40);
+      const title = sanitizeString(req.body?.title || process.env.UPCLOUD_TITLE || 'webmailclient-ai', 64);
+      const hostname = sanitizeString(
+        req.body?.hostname || process.env.UPCLOUD_HOSTNAME || 'portal.webmailclient.ai',
+        64
+      );
+      const repoUrl = sanitizeString(
+        req.body?.repoUrl || process.env.UPCLOUD_REPO_URL || 'https://github.com/therealelyayo/webmail-app.git',
+        240
+      );
+      const branch = sanitizeString(req.body?.branch || process.env.UPCLOUD_REPO_BRANCH || 'main', 80);
+
+      // 1. Locate existing server to replace
+      let targetUuid = requestedUuid;
+      let previousIp: string | null = null;
+      let targetZone = zone;
+
+      const listRes = await fetch(`${UPCLOUD_API_BASE}/server`, {
+        headers: { Authorization: authHeader, Accept: 'application/json' },
+      });
+      if (listRes.ok) {
+        const listJson = (await listRes.json()) as {
+          servers?: { server?: Array<{ uuid?: string; title?: string; state?: string; zone?: string }> };
+        };
+        const servers = listJson.servers?.server || [];
+        const match =
+          (targetUuid ? servers.find((s) => s.uuid === targetUuid) : undefined) ||
+          servers.find((s) => s.title === title && s.uuid) ||
+          (servers.length === 1 ? servers[0] : undefined);
+        if (match?.uuid) {
+          targetUuid = match.uuid;
+          if (match.zone) {
+            targetZone = validateUpCloudZone(match.zone);
+          }
+        }
+      }
+
+      // 2. Stop and remove old server (+ its storage) so trial quota is freed cleanly
+      if (targetUuid) {
+        const detailRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(targetUuid)}`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (detailRes.ok) {
+          const details = (await detailRes.json()) as UpCloudServerResponse;
+          previousIp = extractPublicIpv4(details);
+          if (details.server?.state && details.server.state !== 'stopped') {
+            await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(targetUuid)}/stop`, {
+              method: 'POST',
+              headers: {
+                Authorization: authHeader,
+                Accept: 'application/json',
+                'Content-Type': 'application/json',
+              },
+              body: JSON.stringify({ stop_server: { stop_type: 'soft', timeout: '30' } }),
+            });
+
+            const stopStart = Date.now();
+            while (Date.now() - stopStart < 90_000) {
+              await new Promise((r) => setTimeout(r, 3000));
+              const pollRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(targetUuid)}`, {
+                headers: { Authorization: authHeader, Accept: 'application/json' },
+              });
+              if (pollRes.ok) {
+                const pollJson = (await pollRes.json()) as UpCloudServerResponse;
+                if (pollJson.server?.state === 'stopped') break;
+              }
+            }
+          }
+
+          const delRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(targetUuid)}?storages=1`, {
+            method: 'DELETE',
+            headers: { Authorization: authHeader, Accept: 'application/json' },
+          });
+          if (!delRes.ok && delRes.status !== 404) {
+            const delErr = (await delRes.json().catch(() => ({}))) as UpCloudServerResponse;
+            throw new ApiError({
+              status: 502,
+              code: delErr.error?.error_code || 'UPCLOUD_DELETE_FAILED',
+              title: 'Could Not Remove Previous UpCloud Server',
+              detail: delErr.error?.error_message || `DELETE /1.3/server/${targetUuid} returned HTTP ${delRes.status}.`,
+            });
+          }
+          await new Promise((r) => setTimeout(r, 3000));
+        }
+      }
+
+      // 3. Look up Ubuntu 24.04 LTS template
+      let templateUuid = (process.env.UPCLOUD_TEMPLATE_UUID || '').trim();
+      if (!templateUuid) {
+        const tplRes = await fetch(`${UPCLOUD_API_BASE}/storage/template`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (!tplRes.ok) {
+          throw new ApiError({
+            status: 502,
+            code: 'UPCLOUD_TEMPLATE_LOOKUP_FAILED',
+            title: 'UpCloud API Request Failed',
+            detail: `UpCloud /1.3/storage/template returned HTTP ${tplRes.status}.`,
+          });
+        }
+        const tplJson = (await tplRes.json()) as {
+          storages?: { storage?: UpCloudStorageTemplate[] };
+        };
+        templateUuid = selectUbuntuTemplateUuid(tplJson.storages?.storage || []);
+      }
+
+      // 4. Build hardened bash + Caddy SSL bootstrap script
+      const userData = buildUpCloudCloudInit({
+        repoUrl,
+        branch,
+        appUrl: (process.env.UPCLOUD_APP_URL || '').trim() || 'https://portal.webmailclient.ai',
+        nylasClientId: process.env.NYLAS_CLIENT_ID,
+        nylasApiKey: process.env.NYLAS_API_KEY,
+        nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
+        jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
+        hostPort: 80,
+        containerPort: 8080,
+      });
+
+      // 5. Provision fresh server (try requestedPlan, fallback to 1xCPU-2GB if trial rejects larger plan)
+      const candidatePlans = requestedPlan === '1xCPU-2GB' ? ['1xCPU-2GB'] : [requestedPlan, '1xCPU-2GB'];
+      let created: UpCloudServerResponse = {};
+      let usedPlan = requestedPlan;
+      let createOk = false;
+      let lastStatus = 502;
+
+      for (const planTry of candidatePlans) {
+        const payload = buildUpCloudCreateServerPayload({
+          zone: targetZone,
+          title,
+          hostname,
+          plan: planTry,
+          templateUuid,
+          sshPublicKey,
+          userData,
+        });
+        const createRes = await fetch(`${UPCLOUD_API_BASE}/server`, {
+          method: 'POST',
+          headers: {
+            Authorization: authHeader,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        });
+        lastStatus = createRes.status;
+        created = (await createRes.json().catch(() => ({}))) as UpCloudServerResponse;
+        if (createRes.ok && created.server?.uuid) {
+          usedPlan = planTry;
+          createOk = true;
+          break;
+        }
+      }
+
+      if (!createOk || !created.server?.uuid) {
+        throw new ApiError({
+          status: 502,
+          code: created.error?.error_code || 'UPCLOUD_REDEPLOY_FAILED',
+          title: 'UpCloud Redeploy Failed',
+          detail: created.error?.error_message || `UpCloud /1.3/server returned HTTP ${lastStatus}.`,
+        });
+      }
+
+      const uuid = created.server.uuid;
+      let latest = created;
+      const startedAt = Date.now();
+      while (latest.server?.state !== 'started' && Date.now() - startedAt < 120_000) {
+        await new Promise((r) => setTimeout(r, 4000));
+        const pollRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(uuid)}`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (pollRes.ok) {
+          latest = (await pollRes.json()) as UpCloudServerResponse;
+        }
+      }
+
+      const publicIp = extractPublicIpv4(latest);
+      recordAudit({
+        actorEmail: authReq.authUser.email,
+        action: 'UPCLOUD_SERVER_REDEPLOYED',
+        resource: `/api/v1/deploy/upcloud/${uuid}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({
+        configured: true,
+        redeployed: true,
+        replacedUuid: targetUuid || null,
+        previousIp,
+        uuid,
+        title: latest.server?.title || title,
+        zone: latest.server?.zone || targetZone,
+        plan: usedPlan,
+        state: latest.server?.state || 'maintenance',
+        publicIp,
+        portalUrl: 'https://portal.webmailclient.ai',
+        websiteUrl: 'https://webmailclient.ai',
+        healthUrl: publicIp ? `http://${publicIp}:8080/api/v1/health` : null,
+        nylasCallbackUrl: 'https://portal.webmailclient.ai/api/v1/nylas/callback',
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.get('/api/v1/deploy/upcloud/inspect', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      if (authReq.authUser?.role !== 'admin') {
+        throw new ApiError({
+          status: 403,
+          code: 'FORBIDDEN',
+          title: 'Admin Role Required',
+          detail: 'Only workspace administrators may inspect UpCloud servers.',
+        });
+      }
+      const authHeader = buildUpCloudAuthHeader({
+        token: process.env.UPCLOUD_TOKEN,
+        username: process.env.UPCLOUD_USERNAME,
+        password: process.env.UPCLOUD_PASSWORD,
+      });
+
+      const listRes = await fetch(`${UPCLOUD_API_BASE}/server`, {
+        headers: { Authorization: authHeader, Accept: 'application/json' },
+      });
+      const listJson = (await listRes.json().catch(() => ({}))) as {
+        servers?: { server?: Array<{ uuid?: string; title?: string; state?: string; zone?: string }> };
+      };
+      const servers = listJson.servers?.server || [];
+      const detailed = await Promise.all(
+        servers.map(async (s) => {
+          if (!s.uuid) return s;
+          const [dRes, fwRes] = await Promise.all([
+            fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(s.uuid)}`, {
+              headers: { Authorization: authHeader, Accept: 'application/json' },
+            }),
+            fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(s.uuid)}/firewall_rule`, {
+              headers: { Authorization: authHeader, Accept: 'application/json' },
+            }),
+          ]);
+          const dJson = (await dRes.json().catch(() => ({}))) as Record<string, unknown>;
+          const fwJson = (await fwRes.json().catch(() => ({}))) as Record<string, unknown>;
+          return {
+            uuid: s.uuid,
+            detail: dJson.server || dJson,
+            firewallRules: fwJson,
+          };
+        })
+      );
+
+      res.json({ servers: detailed });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/deploy/upcloud/firewall', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      if (authReq.authUser?.role !== 'admin') {
+        throw new ApiError({
+          status: 403,
+          code: 'FORBIDDEN',
+          title: 'Admin Role Required',
+          detail: 'Only workspace administrators may configure UpCloud firewall rules.',
+        });
+      }
+      const authHeader = buildUpCloudAuthHeader({
+        token: process.env.UPCLOUD_TOKEN,
+        username: process.env.UPCLOUD_USERNAME,
+        password: process.env.UPCLOUD_PASSWORD,
+      });
+
+      const uuid = sanitizeString(req.body?.uuid, 64);
+      if (!uuid) throw new ValidationError('UpCloud server uuid is required.');
+
+      const rules = [
+        { direction: 'in', family: 'IPv4', protocol: 'tcp', destination_port_start: '80', destination_port_end: '80', action: 'accept', comment: 'HTTP ACME & Redirect' },
+        { direction: 'in', family: 'IPv4', protocol: 'tcp', destination_port_start: '443', destination_port_end: '443', action: 'accept', comment: 'HTTPS TLS' },
+        { direction: 'in', family: 'IPv4', protocol: 'udp', destination_port_start: '443', destination_port_end: '443', action: 'accept', comment: 'HTTP/3 QUIC' },
+        { direction: 'in', family: 'IPv4', protocol: 'tcp', destination_port_start: '22', destination_port_end: '22', action: 'accept', comment: 'SSH' },
+        { direction: 'in', family: 'IPv4', protocol: 'icmp', action: 'accept', comment: 'ICMP Ping' },
+        { direction: 'in', action: 'accept', comment: 'Allow inbound fallback' },
+      ];
+
+      const results = [];
+      for (const rule of rules) {
+        const r = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(uuid)}/firewall_rule`, {
+          method: 'POST',
+          headers: {
+            Authorization: authHeader,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify({ firewall_rule: rule }),
+        });
+        results.push({ comment: rule.comment, status: r.status, body: await r.json().catch(() => ({})) });
+      }
+
+      res.json({ uuid, results });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/deploy/upcloud/restart', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      if (authReq.authUser?.role !== 'admin') {
+        throw new ApiError({
+          status: 403,
+          code: 'FORBIDDEN',
+          title: 'Admin Role Required',
+          detail: 'Only workspace administrators may restart UpCloud servers.',
+        });
+      }
+      const authHeader = buildUpCloudAuthHeader({
+        token: process.env.UPCLOUD_TOKEN,
+        username: process.env.UPCLOUD_USERNAME,
+        password: process.env.UPCLOUD_PASSWORD,
+      });
+
+      const uuid = sanitizeString(req.body?.uuid, 64);
+      if (!uuid) throw new ValidationError('UpCloud server uuid is required.');
+
+      const r = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(uuid)}/restart`, {
+        method: 'POST',
+        headers: {
+          Authorization: authHeader,
+          Accept: 'application/json',
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          restart_server: {
+            stop_type: 'soft',
+            timeout: '30',
+            timeout_action: 'destroy',
+          },
+        }),
+      });
+      const body = (await r.json().catch(() => ({}))) as UpCloudServerResponse;
+      if (!r.ok) {
+        throw new ApiError({
+          status: 502,
+          code: body.error?.error_code || 'UPCLOUD_RESTART_FAILED',
+          title: 'UpCloud Server Restart Failed',
+          detail: body.error?.error_message || `UpCloud restart returned HTTP ${r.status}.`,
+        });
+      }
+
+      recordAudit({
+        actorEmail: authReq.authUser.email,
+        action: 'UPCLOUD_SERVER_RESTARTED',
+        resource: `/api/v1/deploy/upcloud/${uuid}/restart`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({ uuid, restarted: true, state: body.server?.state || 'started' });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.get('/api/v1/audit-logs', requireJwt, (req: Request, res: Response) => {
     if (req.query.format === 'csv') {
       res.setHeader('Content-Type', 'text/csv; charset=utf-8');
@@ -1246,7 +2089,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
   app.use('/api', (err: unknown, req: Request, res: Response, _next: NextFunction) => {
     const authReq = req as AuthenticatedRequest;
     const problem = formatProblemDetails(err, authReq.requestId || 'req_unknown');
-    if (problem.status >= 500) {
+    if (problem.status >= 500 && !(err instanceof ApiError)) {
       console.error(`[API Error ${problem.requestId}]`, err);
     }
     res.status(problem.status).type('application/problem+json').json(problem);

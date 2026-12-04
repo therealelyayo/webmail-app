@@ -1,5 +1,6 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Menu, PenSquare, WifiOff } from 'lucide-react';
+import { AgentAccountsView } from './components/AgentAccountsView';
 import { ApiAuditView } from './components/ApiAuditView';
 import { ArchitectureView } from './components/ArchitectureView';
 import { CalendarTasksView } from './components/CalendarTasksView';
@@ -9,14 +10,56 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { MailWorkspace } from './components/MailWorkspace';
 import { NylasMailboxModal } from './components/NylasMailboxModal';
 import { OverviewDashboard } from './components/OverviewDashboard';
+import { ProductWebsite } from './components/ProductWebsite';
 import { Sidebar } from './components/Sidebar';
 import { useWorkspace } from './hooks/useWorkspace';
+import { resolveSiteMode, type SiteMode } from './lib/domains';
 
 function WorkspaceShell() {
   const ws = useWorkspace();
+  const [siteMode, setSiteMode] = useState<SiteMode>(() =>
+    typeof window !== 'undefined'
+      ? resolveSiteMode(window.location.hostname, window.location.pathname, window.location.hash)
+      : 'portal'
+  );
   const [composeOpen, setComposeOpen] = useState(false);
   const [nylasModalOpen, setNylasModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setSiteMode(resolveSiteMode(window.location.hostname, window.location.pathname, window.location.hash));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const switchToWebsite = () => {
+    setSiteMode('website');
+    if (window.location.pathname !== '/website') {
+      window.history.pushState({}, '', '/website');
+    }
+  };
+
+  const switchToPortal = (initialSection?: 'mail' | 'agents' | 'api') => {
+    if (initialSection) {
+      ws.setSection(initialSection);
+    }
+    setSiteMode('portal');
+    if (window.location.pathname === '/website') {
+      window.history.pushState({}, '', '/');
+    }
+  };
+
+  if (siteMode === 'website') {
+    return (
+      <ProductWebsite
+        theme={ws.prefs.theme}
+        onToggleTheme={() => ws.setTheme(ws.prefs.theme === 'dark' ? 'light' : 'dark')}
+        onEnterPortal={switchToPortal}
+      />
+    );
+  }
 
   const activeCustomRule =
     ws.smartRules.find((r) => r.id === ws.activeCustomRuleId) ?? null;
@@ -57,6 +100,7 @@ function WorkspaceShell() {
         isSignedIn={Boolean(ws.firebaseUser)}
         onSignIn={() => void ws.handleGoogleSignIn()}
         onSignOut={() => void ws.handleSignOut()}
+        onOpenProductWebsite={switchToWebsite}
         mobileOpen={mobileMenuOpen}
         onCloseMobile={() => setMobileMenuOpen(false)}
       />
@@ -148,6 +192,31 @@ function WorkspaceShell() {
             onDeleteSmartRule={ws.deleteSmartRule}
             onApplySmartFilters={ws.applySmartFilters}
             onOpenCompose={() => setComposeOpen(true)}
+          />
+        )}
+
+        {ws.section === 'agents' && (
+          <AgentAccountsView
+            configured={ws.nylasConfigured}
+            apiBase={ws.nylasApiBase}
+            accounts={ws.agentAccounts}
+            summary={ws.agentAccountsSummary}
+            activeMailboxGrantId={ws.activeMailboxGrantId}
+            loading={ws.agentAccountsLoading}
+            error={ws.agentAccountsError}
+            onRefresh={ws.refreshAgentAccounts}
+            onCreateAgent={ws.createAgentAccount}
+            onDeleteAgent={ws.deleteAgentAccount}
+            onSyncGrant={(grantId) => ws.syncNylasMailbox(grantId)}
+            onSelectSender={(grantId) => {
+              ws.setActiveMailboxGrantId(grantId);
+              ws.setSection('mail');
+            }}
+            onOpenApiDocs={() => ws.setSection('api')}
+            onOpenComposeWithGrant={(grantId) => {
+              ws.setActiveMailboxGrantId(grantId);
+              setComposeOpen(true);
+            }}
           />
         )}
 

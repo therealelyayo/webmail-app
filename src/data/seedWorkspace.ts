@@ -364,6 +364,16 @@ export const INITIAL_DOMAINS: CustomDomainConfig[] = [
     addedAt: '2026-09-10T08:00:00.000Z',
   },
   {
+    id: 'dom-portal',
+    domain: 'portal.webmailclient.ai',
+    verified: true,
+    spfStatus: 'verified',
+    dkimStatus: 'verified',
+    dmarcStatus: 'verified',
+    e2eePolicy: 'enforce',
+    addedAt: '2026-12-04T02:42:00.000Z',
+  },
+  {
     id: 'dom-2',
     domain: 'nordicops.se',
     verified: true,

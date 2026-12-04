@@ -1,10 +1,12 @@
 import { useState } from 'react';
 import {
   Archive,
+  Bot,
   Calendar,
   Clock,
   FileText,
   FolderPlus,
+  Globe,
   Inbox,
   KeyRound,
   Layers,
@@ -67,6 +69,7 @@ interface SidebarProps {
   isSignedIn: boolean;
   onSignIn: () => void;
   onSignOut: () => void;
+  onOpenProductWebsite: () => void;
   mobileOpen: boolean;
   onCloseMobile: () => void;
 }
@@ -95,6 +98,7 @@ export function Sidebar({
   isSignedIn,
   onSignIn,
   onSignOut,
+  onOpenProductWebsite,
   mobileOpen,
   onCloseMobile,
 }: SidebarProps) {
@@ -123,6 +127,7 @@ export function Sidebar({
 
   const navItems: { id: WorkspaceSection; label: string; icon: typeof Mail }[] = [
     { id: 'mail', label: 'Mail', icon: Mail },
+    { id: 'agents', label: 'Agent Accounts', icon: Bot },
     { id: 'dashboard', label: 'Overview', icon: LayoutDashboard },
     { id: 'calendar', label: 'Calendar & Tasks', icon: Calendar },
     { id: 'collaboration', label: 'Collaboration', icon: MessageSquare },
@@ -461,6 +466,18 @@ export function Sidebar({
             className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
           >
             {theme === 'dark' ? <Sun className="w-3.5 h-3.5" /> : <Moon className="w-3.5 h-3.5" />}
+          </button>
+          <button
+            type="button"
+            onClick={() => {
+              onOpenProductWebsite();
+              onCloseMobile();
+            }}
+            aria-label="Open webmailclient.ai product website"
+            title="View webmailclient.ai product website"
+            className="px-2.5 py-1.5 rounded-md border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors"
+          >
+            <Globe className="w-3.5 h-3.5" />
           </button>
         </div>
 

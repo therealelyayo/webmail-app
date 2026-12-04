@@ -1,5 +1,5 @@
 import { classifyMessage } from './smartFolders.ts';
-import type { EmailMessage, MailFolder, NylasProvider } from '../types/workspace.ts';
+import type { EmailMessage, MailFolder, NylasAgentAccount, NylasProvider } from '../types/workspace.ts';
 
 export const ALLOWED_NYLAS_API_BASES = [
   'https://api.us.nylas.com',
@@ -213,4 +213,92 @@ export function formatNylasSendPayload(input: {
       ? { reply_to: [{ email: input.replyToEmail.trim() }] }
       : {}),
   };
+}
+
+export interface NylasRawGrant {
+  id: string;
+  provider?: string;
+  grant_status?: string;
+  email?: string;
+  name?: string;
+  settings?: {
+    email?: string;
+    name?: string;
+  };
+  scope?: string[];
+  created_at?: number;
+  updated_at?: number;
+}
+
+/**
+ * Normalizes a Nylas v3 Grant / Agent Account response into a typed NylasAgentAccount.
+ */
+export function normalizeNylasGrant(raw: NylasRawGrant): NylasAgentAccount {
+  const email = (raw.email || raw.settings?.email || `grant-${raw.id.slice(0, 6)}@nylas.email`).trim();
+  const fallbackName = email
+    .split('@')[0]
+    .replace(/[._-]+/g, ' ')
+    .replace(/\b\w/g, (c) => c.toUpperCase());
+  const name = (raw.name || raw.settings?.name || fallbackName || 'Agent Account').trim();
+  const provider = (raw.provider || 'nylas').trim().toLowerCase();
+  const rawStatus = (raw.grant_status || '').trim().toLowerCase();
+  const grantStatus: NylasAgentAccount['grantStatus'] =
+    rawStatus === 'valid' ? 'valid' : rawStatus === 'invalid' ? 'invalid' : 'unknown';
+
+  const toIso = (ts?: number) =>
+    typeof ts === 'number' && Number.isFinite(ts) && ts > 0
+      ? new Date(ts > 1e12 ? ts : ts * 1000).toISOString()
+      : new Date().toISOString();
+
+  return {
+    grantId: raw.id,
+    email,
+    name,
+    provider,
+    grantStatus,
+    isAgentAccount: provider === 'nylas' || provider === 'virtual-calendar',
+    createdAt: toIso(raw.created_at),
+    updatedAt: raw.updated_at ? toIso(raw.updated_at) : undefined,
+    scopes: Array.isArray(raw.scope) ? raw.scope : undefined,
+  };
+}
+
+/**
+ * Validates and builds a Nylas v3 POST /v3/connect/custom payload for creating an Agent Account.
+ */
+export function buildNylasAgentAccountPayload(input: { email: string; name?: string }) {
+  const email = input.email.trim().toLowerCase();
+  if (!/^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(email) || email.length > 254) {
+    throw new Error('Provide a valid agent email address (e.g., support@yourdomain.com or agent@yourapp.nylas.email).');
+  }
+  const name = (input.name || '').trim().slice(0, 120);
+  return {
+    provider: 'nylas' as const,
+    ...(name ? { name } : {}),
+    settings: {
+      email,
+    },
+  };
+}
+
+/**
+ * Filters Nylas grants/agent accounts by search query (email, name, or grantId) and type filter.
+ */
+export function filterNylasAgentAccounts(
+  accounts: NylasAgentAccount[],
+  query: string,
+  kind: 'all' | 'agent' | 'oauth' = 'all'
+): NylasAgentAccount[] {
+  const q = query.trim().toLowerCase();
+  return accounts.filter((acc) => {
+    if (kind === 'agent' && !acc.isAgentAccount) return false;
+    if (kind === 'oauth' && acc.isAgentAccount) return false;
+    if (!q) return true;
+    return (
+      acc.email.toLowerCase().includes(q) ||
+      acc.name.toLowerCase().includes(q) ||
+      acc.grantId.toLowerCase().includes(q) ||
+      acc.provider.toLowerCase().includes(q)
+    );
+  });
 }
