@@ -1,5 +1,6 @@
+import { hasHtmlMarkup, sanitizeEmailHtml } from './htmlSanitizer.ts';
 import { classifyMessage } from './smartFolders.ts';
-import type { EmailMessage, MailFolder, NylasAgentAccount, NylasProvider } from '../types/workspace.ts';
+import type { EmailMessage, MailFolder, NylasAgentAccount, NylasFolder, NylasProvider } from '../types/workspace.ts';
 
 export const ALLOWED_NYLAS_API_BASES = [
   'https://api.us.nylas.com',
@@ -240,32 +241,94 @@ export function stripHtmlToPlainText(input: string): string {
     .replace(/&lt;/gi, '<')
     .replace(/&gt;/gi, '>')
     .replace(/&quot;/gi, '"')
-    .replace(/&#39;/gi, "'")
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
     .replace(/[ \t]+\n/g, '\n')
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 }
 
-export function mapNylasFoldersToMailFolder(folders?: string[]): MailFolder {
+export interface NylasRawFolder {
+  id: string;
+  grant_id?: string;
+  name?: string;
+  system_folder?: boolean | string;
+  total_count?: number;
+  unread_count?: number;
+  attributes?: string[];
+}
+
+export function mapNylasFoldersToMailFolder(folders?: string[], folderLookup?: Map<string, NylasFolder>): MailFolder {
   if (!Array.isArray(folders) || folders.length === 0) return 'inbox';
-  const upper = folders.map((f) => String(f).toUpperCase());
-  if (upper.some((f) => f.includes('DRAFT'))) return 'drafts';
-  if (upper.some((f) => f.includes('SENT'))) return 'sent';
-  if (upper.some((f) => f.includes('SNOOZ'))) return 'snoozed';
-  if (upper.some((f) => f.includes('ARCHIVE') || f.includes('ALL'))) {
-    if (!upper.some((f) => f.includes('INBOX'))) return 'archive';
+  const tokens: string[] = [];
+  for (const f of folders) {
+    const raw = String(f);
+    tokens.push(raw.toUpperCase());
+    const meta = folderLookup?.get(raw);
+    if (meta) {
+      if (meta.name) tokens.push(meta.name.toUpperCase());
+      if (meta.systemFolder) tokens.push(meta.systemFolder.toUpperCase());
+    }
+  }
+  if (tokens.some((t) => t.includes('TRASH') || t.includes('DELETED') || t === 'BIN' || t.includes('\\TRASH'))) {
+    return 'trash';
+  }
+  if (tokens.some((t) => t.includes('DRAFT'))) return 'drafts';
+  if (tokens.some((t) => t.includes('SENT'))) return 'sent';
+  if (tokens.some((t) => t.includes('SNOOZ'))) return 'snoozed';
+  if (tokens.some((t) => t.includes('ARCHIVE') || t.includes('ALL MAIL') || t === 'ALL')) {
+    if (!tokens.some((t) => t.includes('INBOX'))) return 'archive';
   }
   return 'inbox';
 }
 
 /**
- * Converts a Nylas v3 message object into the workspace EmailMessage format.
+ * Normalizes a Nylas v3 /v3/grants/{grant_id}/folders item into a typed NylasFolder.
+ */
+export function normalizeNylasFolder(raw: NylasRawFolder, grantId: string): NylasFolder {
+  const id = String(raw.id || '').trim();
+  const name = (raw.name || id || 'Folder').trim().slice(0, 120);
+  const attrStr = Array.isArray(raw.attributes) ? raw.attributes.join(' ') : '';
+  const systemFolder =
+    typeof raw.system_folder === 'string' && raw.system_folder.trim()
+      ? raw.system_folder.trim()
+      : attrStr || undefined;
+  const mappedFolder = mapNylasFoldersToMailFolder([id, name, systemFolder || ''].filter(Boolean));
+  return {
+    id,
+    grantId,
+    name,
+    systemFolder,
+    totalCount: typeof raw.total_count === 'number' ? raw.total_count : undefined,
+    unreadCount: typeof raw.unread_count === 'number' ? raw.unread_count : undefined,
+    mappedFolder,
+  };
+}
+
+/**
+ * Finds the Nylas Trash folder ID for a grant mailbox so trashed messages can be synced to remote Trash.
+ */
+export function findNylasTrashFolderId(folders?: NylasFolder[]): string | null {
+  if (!Array.isArray(folders) || folders.length === 0) return null;
+  const match = folders.find(
+    (f) =>
+      f.mappedFolder === 'trash' ||
+      /trash|deleted|bin/i.test(f.name) ||
+      /trash|deleted|bin/i.test(f.systemFolder || '') ||
+      /trash|deleted|bin/i.test(f.id)
+  );
+  return match?.id ?? null;
+}
+
+/**
+ * Converts a Nylas v3 message object into the workspace EmailMessage format,
+ * preserving sanitized HTML markup for rich HTML email viewing alongside plain text.
  */
 export function normalizeNylasMessage(
   raw: NylasRawMessage,
   grantId: string,
   mailboxEmail: string,
-  ownerId: string
+  ownerId: string,
+  folderLookup?: Map<string, NylasFolder>
 ): EmailMessage {
   const fromEntry = Array.isArray(raw.from) && raw.from.length > 0 ? raw.from[0] : undefined;
   const toEntry = Array.isArray(raw.to) && raw.to.length > 0 ? raw.to[0] : undefined;
@@ -274,8 +337,11 @@ export function normalizeNylasMessage(
   const senderName = (fromEntry?.name || senderEmail.split('@')[0] || 'Sender').trim();
   const recipientEmail = (toEntry?.email || mailboxEmail).trim();
   const subject = (raw.subject || '(No Subject)').trim().slice(0, 240);
-  const plainBody = stripHtmlToPlainText(raw.body || raw.snippet || '').slice(0, 12000);
-  const preview = (raw.snippet || plainBody).replace(/\s+/g, ' ').trim().slice(0, 140);
+  const rawBody = raw.body || raw.snippet || '';
+  const plainBody = stripHtmlToPlainText(rawBody).slice(0, 12000);
+  const htmlBody = hasHtmlMarkup(rawBody) ? sanitizeEmailHtml(rawBody) : undefined;
+  const cleanSnippet = raw.snippet ? stripHtmlToPlainText(raw.snippet) : '';
+  const preview = (cleanSnippet || plainBody).replace(/\s+/g, ' ').trim().slice(0, 140);
   const domain = senderEmail.includes('@') ? senderEmail.split('@')[1] : 'external';
   const createdIso =
     typeof raw.date === 'number' && Number.isFinite(raw.date)
@@ -298,16 +364,21 @@ export function normalizeNylasMessage(
     subject,
     preview,
     body: plainBody || preview,
+    ...(htmlBody ? { htmlBody } : {}),
     encryptedPayload: '',
     iv: '',
     keyFingerprint: '',
-    folder: mapNylasFoldersToMailFolder(raw.folders),
+    folder: mapNylasFoldersToMailFolder(raw.folders, folderLookup),
     smartFolder: classification.smartFolder,
     isEncrypted: false,
     isRead: raw.unread === undefined ? true : !raw.unread,
     isStarred: Boolean(raw.starred),
     priority: classification.priority,
     domain,
+    grantId,
+    mailboxEmail,
+    nylasMessageId: raw.id,
+    nylasFolders: Array.isArray(raw.folders) ? raw.folders.map((f) => String(f)) : undefined,
     createdAt: createdIso,
     updatedAt: createdIso,
   };

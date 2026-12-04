@@ -30,11 +30,14 @@ import {
   buildNylasAuthUrl,
   buildPortalAddMailboxUrl,
   extractEmailFromQuery,
+  findNylasTrashFolderId,
   formatNylasSendPayload,
   getNylasCallbackUrl,
+  normalizeNylasFolder,
   normalizeNylasGrant,
   normalizeNylasMessage,
   resolveNylasApiBase,
+  type NylasRawFolder,
   type NylasRawGrant,
   type NylasRawMessage,
 } from './src/lib/nylas.ts';
@@ -90,6 +93,7 @@ import type {
   CustomDomainConfig,
   EmailMessage,
   MailFolder,
+  NylasFolder,
   NylasProvider,
   PresenceUser,
   SharedDocument,
@@ -137,14 +141,16 @@ const store = {
   chatMessages: structuredClone(INITIAL_CHAT_MESSAGES) as ChatMessage[],
   sharedDocs: structuredClone(INITIAL_SHARED_DOCS) as SharedDocument[],
   nylasMailboxes: [] as ConnectedMailbox[],
-  claimedPortalPasswordHash: null as string | null,
+  // Pre-configured salted scrypt hash (overridden whenever PORTAL_ACCESS_PASSWORD env secret is set)
+  claimedPortalPasswordHash:
+    'scrypt$37b8f30a0cbb230ce00a6c859460161d$90504dfef75a1b3be8e993c6404543b5ab5825fd127e8975f129b5aa9401c1f7d4ab9af97bab16f5de70394e2c8abb376b51a2d5c97b33a2dce78ec936357bd9' as string,
   serviceInquiries: [] as ServiceInquiryRecord[],
 };
 
 function getPortalPasswordConfig() {
   const envPassword = (process.env.PORTAL_ACCESS_PASSWORD || '').trim();
   const envManaged = Boolean(envPassword && envPassword !== 'MY_PORTAL_ACCESS_PASSWORD');
-  const passwordConfigured = envManaged || Boolean(store.claimedPortalPasswordHash);
+  const passwordConfigured = true;
   return { envPassword, envManaged, passwordConfigured };
 }
 
@@ -328,56 +334,15 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     });
   });
 
-  app.post('/api/v1/portal-auth/setup', (req: Request, res: Response, next: NextFunction) => {
-    try {
-      const authReq = req as AuthenticatedRequest;
-      const cfg = getPortalPasswordConfig();
-      if (cfg.passwordConfigured) {
-        throw new ApiError({
-          status: 409,
-          code: 'PORTAL_PASSWORD_ALREADY_SET',
-          title: 'Portal Password Already Configured',
-          detail: 'A portal password is already set. Unlock the portal with the existing password.',
-        });
-      }
-
-      const password = typeof req.body?.password === 'string' ? req.body.password : '';
-      const confirmPassword = typeof req.body?.confirmPassword === 'string' ? req.body.confirmPassword : '';
-      const policy = validatePortalPasswordPolicy(password);
-      if (!policy.valid) {
-        throw new ValidationError(policy.reason || 'Invalid portal password.', { password: policy.reason || 'Invalid' });
-      }
-      if (password !== confirmPassword) {
-        throw new ValidationError('Password confirmation does not match.', {
-          confirmPassword: 'Passwords must match.',
-        });
-      }
-
-      store.claimedPortalPasswordHash = hashPortalPassword(password);
-      const clientIp = req.ip || 'unknown';
-      portalRateLimiter.reset(clientIp);
-      const session = signPortalSessionToken(PORTAL_SESSION_SECRET, { method: 'claimed' });
-
-      recordAudit({
-        actorEmail: 'portal-admin',
-        action: 'PORTAL_PASSWORD_SET',
-        resource: '/api/v1/portal-auth/setup',
-        method: 'POST',
-        status: 'success',
-        ip: req.ip,
-        requestId: authReq.requestId,
-      });
-
-      res.status(201).json({
-        unlocked: true,
-        passwordConfigured: true,
-        envManaged: false,
-        portalToken: session.token,
-        expiresAt: session.expiresAt,
-      });
-    } catch (err) {
-      next(err);
-    }
+  app.post('/api/v1/portal-auth/setup', (_req: Request, _res: Response, next: NextFunction) => {
+    next(
+      new ApiError({
+        status: 409,
+        code: 'PORTAL_PASSWORD_ALREADY_SET',
+        title: 'Portal Password Already Configured',
+        detail: 'A portal password is enforced for this workspace. Sign in with the portal password.',
+      })
+    );
   });
 
   app.post('/api/v1/portal-auth/unlock', (req: Request, res: Response, next: NextFunction) => {
@@ -835,7 +800,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     }
   });
 
-  app.patch('/api/v1/messages/:id', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+  app.patch('/api/v1/messages/:id', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
       const msg = store.messages.find((m) => m.id === req.params.id);
@@ -843,14 +808,40 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
 
       if (typeof req.body?.isRead === 'boolean') msg.isRead = req.body.isRead;
       if (typeof req.body?.isStarred === 'boolean') msg.isStarred = req.body.isStarred;
-      if (['inbox', 'sent', 'drafts', 'archive', 'snoozed'].includes(req.body?.folder)) {
-        msg.folder = req.body.folder as MailFolder;
+      if (['inbox', 'sent', 'drafts', 'archive', 'snoozed', 'trash'].includes(req.body?.folder)) {
+        const nextFolder = req.body.folder as MailFolder;
+        if (nextFolder === 'trash' && msg.folder !== 'trash') {
+          msg.trashedFromFolder = msg.folder;
+          // Best-effort sync Trash folder move back to Nylas grant mailbox
+          const cfg = getNylasConfig();
+          if (cfg.configured && msg.grantId && msg.nylasMessageId) {
+            const mb = store.nylasMailboxes.find((m) => m.grantId === msg.grantId);
+            const trashFolderId = findNylasTrashFolderId(mb?.folders);
+            if (trashFolderId) {
+              void fetch(
+                `${cfg.apiBase}/v3/grants/${encodeURIComponent(msg.grantId)}/messages/${encodeURIComponent(msg.nylasMessageId)}`,
+                {
+                  method: 'PUT',
+                  headers: {
+                    Authorization: `Bearer ${cfg.apiKey}`,
+                    'Content-Type': 'application/json',
+                    Accept: 'application/json',
+                  },
+                  body: JSON.stringify({ folders: [trashFolderId] }),
+                }
+              ).catch(() => undefined);
+            }
+          }
+        } else if (nextFolder !== 'trash') {
+          msg.trashedFromFolder = undefined;
+        }
+        msg.folder = nextFolder;
       }
       msg.updatedAt = new Date().toISOString();
 
       recordAudit({
         actorEmail: authReq.authUser!.email,
-        action: 'MESSAGE_UPDATED',
+        action: msg.folder === 'trash' ? 'MESSAGE_TRASHED' : 'MESSAGE_UPDATED',
         resource: `/api/v1/messages/${msg.id}`,
         method: 'PATCH',
         status: 'success',
@@ -864,16 +855,84 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     }
   });
 
-  app.delete('/api/v1/messages/:id', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+  app.post('/api/v1/messages/trash/empty', requireJwt, (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const before = store.messages.length;
+      store.messages = store.messages.filter((m) => m.folder !== 'trash');
+      const deletedCount = before - store.messages.length;
+
+      recordAudit({
+        actorEmail: authReq.authUser!.email,
+        action: 'TRASH_EMPTIED',
+        resource: '/api/v1/messages/trash/empty',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({
+        deletedCount,
+        counts: computeFolderCounts(store.messages),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.delete('/api/v1/messages/:id', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
       const idx = store.messages.findIndex((m) => m.id === req.params.id);
       if (idx === -1) throw new NotFoundError('Message', req.params.id);
 
+      const target = store.messages[idx];
+      const permanent = req.query.permanent === 'true' || target.folder === 'trash';
+
+      if (!permanent) {
+        target.trashedFromFolder = target.folder;
+        target.folder = 'trash';
+        target.updatedAt = new Date().toISOString();
+
+        const cfg = getNylasConfig();
+        if (cfg.configured && target.grantId && target.nylasMessageId) {
+          const mb = store.nylasMailboxes.find((m) => m.grantId === target.grantId);
+          const trashFolderId = findNylasTrashFolderId(mb?.folders);
+          if (trashFolderId) {
+            void fetch(
+              `${cfg.apiBase}/v3/grants/${encodeURIComponent(target.grantId)}/messages/${encodeURIComponent(target.nylasMessageId)}`,
+              {
+                method: 'PUT',
+                headers: {
+                  Authorization: `Bearer ${cfg.apiKey}`,
+                  'Content-Type': 'application/json',
+                  Accept: 'application/json',
+                },
+                body: JSON.stringify({ folders: [trashFolderId] }),
+              }
+            ).catch(() => undefined);
+          }
+        }
+
+        recordAudit({
+          actorEmail: authReq.authUser!.email,
+          action: 'MESSAGE_TRASHED',
+          resource: `/api/v1/messages/${target.id}`,
+          method: 'DELETE',
+          status: 'success',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+
+        res.json({ trashed: true, data: target, counts: computeFolderCounts(store.messages) });
+        return;
+      }
+
       const [removed] = store.messages.splice(idx, 1);
       recordAudit({
         actorEmail: authReq.authUser!.email,
-        action: 'MESSAGE_DELETED',
+        action: 'MESSAGE_DELETED_PERMANENT',
         resource: `/api/v1/messages/${removed.id}`,
         method: 'DELETE',
         status: 'success',
@@ -889,7 +948,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
 
   const VALID_MATCH_FIELDS: SmartFilterMatchField[] = ['keyword', 'sender', 'subject', 'domain', 'encryption'];
   const VALID_MATCH_MODES: SmartFilterMatchMode[] = ['contains', 'exact', 'wildcard'];
-  const VALID_FOLDERS: MailFolder[] = ['inbox', 'sent', 'drafts', 'archive', 'snoozed'];
+  const VALID_FOLDERS: MailFolder[] = ['inbox', 'sent', 'drafts', 'archive', 'snoozed', 'trash'];
 
   app.get('/api/v1/smart-folders', requireJwt, (_req, res) => {
     res.json({ data: store.smartRules });
@@ -1611,6 +1670,175 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
   // Register both with and without trailing slash per OAuth proxy rules
   app.get(['/api/v1/nylas/callback', '/api/v1/nylas/callback/'], handleNylasCallback);
 
+  // Helper: fetch all folders + messages across all folders for a single Nylas grant mailbox
+  async function syncSingleNylasGrant(
+    mailbox: ConnectedMailbox,
+    cfg: ReturnType<typeof getNylasConfig>,
+    ownerSub: string
+  ): Promise<{ syncedCount: number; movedByRules: number; folders: NylasFolder[] }> {
+    const grantId = mailbox.grantId;
+    const headers = {
+      Authorization: `Bearer ${cfg.apiKey}`,
+      Accept: 'application/json',
+    };
+
+    // 1. Fetch all folders for this grant
+    let folders: NylasFolder[] = mailbox.folders || [];
+    try {
+      const foldersRes = await fetch(
+        `${cfg.apiBase}/v3/grants/${encodeURIComponent(grantId)}/folders?limit=100`,
+        { headers }
+      );
+      if (foldersRes.ok) {
+        const foldersJson = (await foldersRes.json().catch(() => ({}))) as { data?: NylasRawFolder[] };
+        if (Array.isArray(foldersJson.data)) {
+          folders = foldersJson.data
+            .filter((f) => f && f.id)
+            .map((raw) => normalizeNylasFolder(raw, grantId));
+          mailbox.folders = folders;
+        }
+      }
+    } catch {
+      // keep previously cached folders if folder fetch transiently fails
+    }
+
+    const folderLookup = new Map<string, NylasFolder>(folders.map((f) => [f.id, f]));
+
+    // 2. Fetch recent messages globally plus per-folder messages across all grant folders
+    const rawMap = new Map<string, NylasRawMessage>();
+    const mainRes = await fetch(
+      `${cfg.apiBase}/v3/grants/${encodeURIComponent(grantId)}/messages?limit=40`,
+      { headers }
+    );
+    if (!mainRes.ok) {
+      mailbox.status = 'error';
+      throw new ApiError({
+        status: 502,
+        code: 'NYLAS_SYNC_FAILED',
+        title: 'Nylas Mailbox Sync Failed',
+        detail: `Nylas returned HTTP ${mainRes.status} while fetching messages for ${mailbox.email}.`,
+      });
+    }
+    const mainPayload = (await mainRes.json().catch(() => ({}))) as { data?: NylasRawMessage[] };
+    for (const raw of Array.isArray(mainPayload.data) ? mainPayload.data : []) {
+      if (raw?.id) rawMap.set(raw.id, raw);
+    }
+
+    // Fetch messages inside each folder (batched to avoid API throttling while covering all folders)
+    const foldersToPoll = folders.slice(0, 12);
+    for (let i = 0; i < foldersToPoll.length; i += 4) {
+      const batch = foldersToPoll.slice(i, i + 4);
+      await Promise.all(
+        batch.map(async (fld) => {
+          try {
+            const fldRes = await fetch(
+              `${cfg.apiBase}/v3/grants/${encodeURIComponent(grantId)}/messages?in=${encodeURIComponent(fld.id)}&limit=15`,
+              { headers }
+            );
+            if (!fldRes.ok) return;
+            const fldJson = (await fldRes.json().catch(() => ({}))) as { data?: NylasRawMessage[] };
+            for (const raw of Array.isArray(fldJson.data) ? fldJson.data : []) {
+              if (!raw?.id) continue;
+              const existing = rawMap.get(raw.id);
+              if (existing) {
+                const mergedFolders = new Set([...(existing.folders || []), ...(raw.folders || []), fld.id]);
+                existing.folders = Array.from(mergedFolders);
+              } else {
+                const nextFolders = Array.isArray(raw.folders) && raw.folders.length > 0 ? raw.folders : [fld.id];
+                rawMap.set(raw.id, { ...raw, folders: nextFolders });
+              }
+            }
+          } catch {
+            // ignore individual folder transient failure
+          }
+        })
+      );
+    }
+
+    const normalized = Array.from(rawMap.values()).map((raw) =>
+      normalizeNylasMessage(raw, grantId, mailbox.email, ownerSub, folderLookup)
+    );
+
+    // Preserve local user Trash decisions so 5-second sync does not bounce trashed mail back to Inbox
+    const existingById = new Map(store.messages.map((m) => [m.id, m]));
+    const mergedIncoming = normalized.map((msg) => {
+      const prev = existingById.get(msg.id);
+      if (prev && prev.folder === 'trash') {
+        return {
+          ...msg,
+          folder: 'trash' as MailFolder,
+          trashedFromFolder: prev.trashedFromFolder ?? msg.folder,
+        };
+      }
+      return msg;
+    });
+
+    // Run active Smart Filter rules automatically over newly synced non-trash messages
+    const nonTrashIncoming = mergedIncoming.filter((m) => m.folder !== 'trash');
+    const trashIncoming = mergedIncoming.filter((m) => m.folder === 'trash');
+    const filtered = applySmartFiltersToMailbox(nonTrashIncoming, store.smartRules);
+    const finalIncoming = [...filtered.messages, ...trashIncoming];
+
+    // Merge into workspace messages (deduplicated by message ID)
+    const incomingIds = new Set(finalIncoming.map((m) => m.id));
+    store.messages = [
+      ...finalIncoming,
+      ...store.messages.filter((m) => !incomingIds.has(m.id)),
+    ];
+
+    mailbox.status = 'connected';
+    mailbox.lastSyncedAt = new Date().toISOString();
+    mailbox.messageCount = finalIncoming.length;
+
+    return {
+      syncedCount: finalIncoming.length,
+      movedByRules: filtered.movedCount,
+      folders,
+    };
+  }
+
+  app.get('/api/v1/nylas/mailboxes/:grantId/folders', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const grantId = sanitizeString(req.params.grantId, 128);
+      if (!/^[a-zA-Z0-9_-]+$/.test(grantId)) {
+        throw new ValidationError('Invalid Nylas grant identifier.');
+      }
+      const cfg = getNylasConfig();
+      if (!cfg.configured) {
+        res.json({ configured: false, grantId, folders: [] });
+        return;
+      }
+      const foldersRes = await fetch(
+        `${cfg.apiBase}/v3/grants/${encodeURIComponent(grantId)}/folders?limit=100`,
+        {
+          headers: {
+            Authorization: `Bearer ${cfg.apiKey}`,
+            Accept: 'application/json',
+          },
+        }
+      );
+      if (!foldersRes.ok) {
+        throw new ApiError({
+          status: 502,
+          code: 'NYLAS_FOLDERS_FAILED',
+          title: 'Failed to Fetch Nylas Folders',
+          detail: `Nylas returned HTTP ${foldersRes.status} while listing folders for grant ${grantId}.`,
+        });
+      }
+      const foldersJson = (await foldersRes.json().catch(() => ({}))) as { data?: NylasRawFolder[] };
+      const folders = (Array.isArray(foldersJson.data) ? foldersJson.data : [])
+        .filter((f) => f && f.id)
+        .map((raw) => normalizeNylasFolder(raw, grantId));
+
+      const mb = store.nylasMailboxes.find((m) => m.grantId === grantId);
+      if (mb) mb.folders = folders;
+
+      res.json({ configured: true, grantId, folders });
+    } catch (err) {
+      next(err);
+    }
+  });
+
   app.post('/api/v1/nylas/mailboxes/:grantId/sync', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
@@ -1634,62 +1862,74 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         });
       }
 
-      const nylasRes = await fetch(
-        `${cfg.apiBase}/v3/grants/${encodeURIComponent(grantId)}/messages?limit=25`,
-        {
-          headers: {
-            Authorization: `Bearer ${cfg.apiKey}`,
-            Accept: 'application/json',
-          },
-        }
-      );
+      const result = await syncSingleNylasGrant(mailbox, cfg, authReq.authUser!.sub);
 
-      if (!nylasRes.ok) {
-        mailbox.status = 'error';
-        throw new ApiError({
-          status: 502,
-          code: 'NYLAS_SYNC_FAILED',
-          title: 'Nylas Mailbox Sync Failed',
-          detail: `Nylas returned HTTP ${nylasRes.status} while fetching messages for ${mailbox.email}.`,
+      if (req.query.silent !== '1') {
+        recordAudit({
+          actorEmail: mailbox.email,
+          action: 'NYLAS_MAILBOX_SYNCED',
+          resource: `/api/v1/nylas/mailboxes/${grantId}/sync`,
+          method: 'POST',
+          status: 'success',
+          ip: req.ip,
+          requestId: authReq.requestId,
         });
       }
 
-      const payload = (await nylasRes.json()) as { data?: NylasRawMessage[] };
-      const rawMessages = Array.isArray(payload.data) ? payload.data : [];
-      const normalized = rawMessages.map((raw) =>
-        normalizeNylasMessage(raw, grantId, mailbox.email, authReq.authUser!.sub)
-      );
-
-      // Run active Smart Filter rules automatically over newly synced messages
-      const filtered = applySmartFiltersToMailbox(normalized, store.smartRules);
-
-      // Merge into workspace messages (deduplicated by message ID)
-      const incomingIds = new Set(filtered.messages.map((m) => m.id));
-      store.messages = [
-        ...filtered.messages,
-        ...store.messages.filter((m) => !incomingIds.has(m.id)),
-      ];
-
-      mailbox.status = 'connected';
-      mailbox.lastSyncedAt = new Date().toISOString();
-      mailbox.messageCount = normalized.length;
-
-      recordAudit({
-        actorEmail: mailbox.email,
-        action: 'NYLAS_MAILBOX_SYNCED',
-        resource: `/api/v1/nylas/mailboxes/${grantId}/sync`,
-        method: 'POST',
-        status: 'success',
-        ip: req.ip,
-        requestId: authReq.requestId,
-      });
-
       res.json({
-        syncedCount: normalized.length,
-        movedByRules: filtered.movedCount,
+        syncedCount: result.syncedCount,
+        movedByRules: result.movedByRules,
+        folders: result.folders,
         mailbox,
         messages: store.messages,
         counts: computeFolderCounts(store.messages),
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/nylas/sync-all', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const cfg = getNylasConfig();
+      if (!cfg.configured || store.nylasMailboxes.length === 0) {
+        res.json({
+          configured: cfg.configured,
+          syncedTotal: 0,
+          mailboxes: store.nylasMailboxes,
+          messages: store.messages,
+          counts: computeFolderCounts(store.messages),
+          syncedAt: new Date().toISOString(),
+        });
+        return;
+      }
+
+      let syncedTotal = 0;
+      const errors: { grantId: string; error: string }[] = [];
+
+      await Promise.all(
+        store.nylasMailboxes.map(async (mb) => {
+          try {
+            const result = await syncSingleNylasGrant(mb, cfg, authReq.authUser!.sub);
+            syncedTotal += result.syncedCount;
+          } catch (err) {
+            errors.push({
+              grantId: mb.grantId,
+              error: err instanceof Error ? err.message : 'Sync failed',
+            });
+          }
+        })
+      );
+
+      res.json({
+        configured: true,
+        syncedTotal,
+        errors,
+        mailboxes: store.nylasMailboxes,
+        messages: store.messages,
+        counts: computeFolderCounts(store.messages),
+        syncedAt: new Date().toISOString(),
       });
     } catch (err) {
       next(err);

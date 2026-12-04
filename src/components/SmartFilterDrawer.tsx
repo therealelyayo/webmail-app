@@ -45,6 +45,7 @@ const FOLDER_LABELS: Record<MailFolder, string> = {
   drafts: 'Drafts',
   snoozed: 'Snoozed',
   archive: 'Archive',
+  trash: 'Trash',
 };
 
 const FIELD_LABELS: Record<SmartFilterMatchField, string> = {
@@ -308,6 +309,7 @@ export function SmartFilterDrawer({
                 <option value="inbox">Inbox</option>
                 <option value="sent">Sent</option>
                 <option value="drafts">Drafts</option>
+                <option value="trash">Trash</option>
               </select>
             </div>
 

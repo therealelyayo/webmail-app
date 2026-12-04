@@ -7,9 +7,11 @@ import {
   buildPortalAddMailboxUrl,
   extractEmailFromQuery,
   filterNylasAgentAccounts,
+  findNylasTrashFolderId,
   formatNylasSendPayload,
   getNylasCallbackUrl,
   mapNylasFoldersToMailFolder,
+  normalizeNylasFolder,
   normalizeNylasGrant,
   normalizeNylasMessage,
   parseMailboxConnectQueryParams,
@@ -118,7 +120,7 @@ test('normalizeNylasMessage converts Nylas v3 payload into EmailMessage safely',
     {
       id: 'nyl_msg_99',
       subject: 'Urgent Security Audit Update',
-      snippet: 'All checks passed.',
+      snippet: 'We don&#39;t miss Q4 &amp; SOC2 checks.',
       body: '<div>All <b>security</b> checks passed.</div>',
       from: [{ name: 'Alice Chen', email: 'alice@partner.io' }],
       to: [{ email: 'michaelts259@gmail.com' }],
@@ -139,6 +141,7 @@ test('normalizeNylasMessage converts Nylas v3 payload into EmailMessage safely',
   assert.equal(msg.isRead, false);
   assert.equal(msg.isStarred, true);
   assert.equal(msg.smartFolder, 'priority');
+  assert.equal(msg.preview, "We don't miss Q4 & SOC2 checks.");
   assert.equal(msg.body, 'All security checks passed.');
 });
 
@@ -201,4 +204,40 @@ test('filterNylasAgentAccounts filters by email, name, and grant kind', () => {
   assert.equal(filterNylasAgentAccounts(accounts, 'ops', 'all').length, 1);
   assert.equal(filterNylasAgentAccounts(accounts, '', 'agent').length, 1);
   assert.equal(filterNylasAgentAccounts(accounts, '', 'oauth').length, 1);
+});
+
+test('normalizeNylasFolder, findNylasTrashFolderId, and normalizeNylasMessage preserve sanitized HTML and grant folder metadata', () => {
+  const inboxFolder = normalizeNylasFolder(
+    { id: 'fld_inbox', name: 'INBOX', total_count: 14, unread_count: 2 },
+    'grant_123'
+  );
+  const trashFolder = normalizeNylasFolder(
+    { id: 'fld_trash', name: 'Deleted Items', system_folder: 'trash', total_count: 3, unread_count: 0 },
+    'grant_123'
+  );
+  assert.equal(inboxFolder.mappedFolder, 'inbox');
+  assert.equal(trashFolder.mappedFolder, 'trash');
+  assert.equal(findNylasTrashFolderId([inboxFolder, trashFolder]), 'fld_trash');
+  assert.equal(mapNylasFoldersToMailFolder(['fld_trash'], new Map([['fld_trash', trashFolder]])), 'trash');
+
+  const msg = normalizeNylasMessage(
+    {
+      id: 'm_html_1',
+      subject: 'Rich HTML Report',
+      body: '<h2>Summary</h2><p>All <strong>checks</strong> green.</p><script>alert(1)</script>',
+      from: [{ name: 'Reporter', email: 'rep@acme.io' }],
+      folders: ['fld_inbox'],
+      unread: true,
+    },
+    'grant_123',
+    'ops@acme.io',
+    'usr_1',
+    new Map([['fld_inbox', inboxFolder]])
+  );
+  assert.equal(msg.grantId, 'grant_123');
+  assert.equal(msg.mailboxEmail, 'ops@acme.io');
+  assert.equal(msg.nylasMessageId, 'm_html_1');
+  assert.ok(msg.htmlBody);
+  assert.match(msg.htmlBody!, /<h2>Summary<\/h2>/);
+  assert.doesNotMatch(msg.htmlBody!, /<script/i);
 });

@@ -3,9 +3,12 @@ import {
   Archive,
   Bot,
   Calendar,
+  ChevronDown,
+  ChevronRight,
   Clock,
   FileSearch,
   FileText,
+  Folder,
   FolderPlus,
   Globe,
   Inbox,
@@ -21,10 +24,13 @@ import {
   MessageSquare,
   Moon,
   PenSquare,
+  RefreshCw,
   Send,
+  Settings,
   Shield,
   Sparkles,
   Sun,
+  Trash2,
   Users,
   Wifi,
   WifiOff,
@@ -45,12 +51,17 @@ interface SidebarProps {
   activeFolder: MailFolder | 'all';
   activeSmartFolder: SmartFolderType | 'all';
   activeCustomRuleId: string | null;
+  activeGrantFilter: string | null;
+  activeGrantFolderId: string | null;
   onSelectMailFolder: (folder: MailFolder) => void;
   onSelectSmartFolder: (smart: SmartFolderType) => void;
   onSelectCustomRule: (ruleId: string) => void;
+  onSelectGrantFolder: (grantId: string, folderId: string | null) => void;
   folderCounts: FolderCounts;
   smartRules: SmartFolderRule[];
   connectedMailboxes: ConnectedMailbox[];
+  syncingAll: boolean;
+  onSyncAllNow: () => void;
   onOpenNylasModal: () => void;
   onCreateSmartRule: (rule: {
     name: string;
@@ -83,12 +94,17 @@ export function Sidebar({
   activeFolder,
   activeSmartFolder,
   activeCustomRuleId,
+  activeGrantFilter,
+  activeGrantFolderId,
   onSelectMailFolder,
   onSelectSmartFolder,
   onSelectCustomRule,
+  onSelectGrantFolder,
   folderCounts,
   smartRules,
   connectedMailboxes,
+  syncingAll,
+  onSyncAllNow,
   onOpenNylasModal,
   onCreateSmartRule,
   onOpenCompose,
@@ -111,6 +127,12 @@ export function Sidebar({
   const [ruleField, setRuleField] = useState<SmartFolderRule['matchField']>('keyword');
   const [ruleValue, setRuleValue] = useState('');
   const [ruleTargetFolder, setRuleTargetFolder] = useState<MailFolder>('archive');
+  // Track collapsed grants (grants default to expanded so all folders are immediately browsable)
+  const [collapsedGrants, setCollapsedGrants] = useState<Record<string, boolean>>({});
+
+  const toggleGrantExpanded = (grantId: string) => {
+    setCollapsedGrants((prev) => ({ ...prev, [grantId]: !prev[grantId] }));
+  };
 
   const handleRuleSubmit = (e: React.FormEvent) => {
     e.preventDefault();
@@ -140,6 +162,7 @@ export function Sidebar({
     { id: 'collaboration', label: 'Collaboration', icon: MessageSquare },
     { id: 'api', label: 'API & Audit', icon: KeyRound },
     { id: 'architecture', label: 'Architecture', icon: Layers },
+    { id: 'settings', label: 'Settings', icon: Settings },
   ];
 
   const mailboxItems: { id: MailFolder; label: string; count: number; icon: typeof Inbox }[] = [
@@ -148,6 +171,7 @@ export function Sidebar({
     { id: 'drafts', label: 'Drafts', count: folderCounts.drafts, icon: FileText },
     { id: 'snoozed', label: 'Snoozed', count: folderCounts.snoozed, icon: Clock },
     { id: 'archive', label: 'Archive', count: folderCounts.archive, icon: Archive },
+    { id: 'trash', label: 'Trash', count: folderCounts.trash, icon: Trash2 },
   ];
 
   const smartItems: { id: SmartFolderType; label: string; count: number; icon: typeof Lock }[] = [
@@ -254,6 +278,7 @@ export function Sidebar({
               const Icon = item.icon;
               const active =
                 section === 'mail' &&
+                !activeGrantFilter &&
                 activeSmartFolder === 'all' &&
                 !activeCustomRuleId &&
                 activeFolder === item.id;
@@ -284,24 +309,139 @@ export function Sidebar({
                 </button>
               );
             })}
-
-            {connectedMailboxes.map((mb) => (
-              <button
-                key={mb.grantId}
-                type="button"
-                onClick={() => {
-                  onOpenNylasModal();
-                  onCloseMobile();
-                }}
-                className="w-full flex items-center justify-between px-2.5 py-1 text-xs rounded-md text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/40 dark:hover:bg-slate-800/40 transition-colors"
-              >
-                <span className="truncate">{mb.email}</span>
-                <span className="text-[10px] font-mono text-emerald-700 dark:text-emerald-400 shrink-0">
-                  Nylas
-                </span>
-              </button>
-            ))}
           </div>
+
+          {/* Connected Nylas Grant Mailboxes & All Folders */}
+          {connectedMailboxes.length > 0 && (
+            <div className="pt-2 space-y-1.5">
+              <div className="flex items-center justify-between px-2.5">
+                <span className="text-[11px] font-medium text-slate-500 dark:text-slate-400">
+                  Grant Mailboxes
+                </span>
+                <button
+                  type="button"
+                  onClick={onSyncAllNow}
+                  disabled={syncingAll || isOffline}
+                  aria-label="Sync all grant mailbox folders now"
+                  title="Sync all grant folders"
+                  className="p-0.5 text-slate-500 hover:text-blue-700 dark:text-slate-400 dark:hover:text-blue-400 disabled:opacity-40 rounded"
+                >
+                  <RefreshCw className={`w-3 h-3 ${syncingAll ? 'animate-spin' : ''}`} />
+                </button>
+              </div>
+              <div className="space-y-1">
+                {connectedMailboxes.map((mb) => {
+                  const isExpanded = !collapsedGrants[mb.grantId];
+                  const folders = mb.folders ?? [];
+                  const isGrantSelected =
+                    section === 'mail' &&
+                    activeGrantFilter === mb.grantId &&
+                    !activeGrantFolderId;
+                  return (
+                    <div key={mb.grantId} className="space-y-0.5">
+                      <div
+                        className={`flex items-center gap-1 px-1.5 py-1 rounded-md transition-colors ${
+                          isGrantSelected
+                            ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300'
+                            : 'text-slate-700 dark:text-slate-300 hover:bg-slate-200/40 dark:hover:bg-slate-800/40'
+                        }`}
+                      >
+                        <button
+                          type="button"
+                          onClick={() => toggleGrantExpanded(mb.grantId)}
+                          aria-label={`${isExpanded ? 'Collapse' : 'Expand'} folders for ${mb.email}`}
+                          aria-expanded={isExpanded}
+                          className="p-0.5 text-slate-400 hover:text-slate-700 dark:hover:text-slate-200 shrink-0"
+                        >
+                          {isExpanded ? (
+                            <ChevronDown className="w-3.5 h-3.5" />
+                          ) : (
+                            <ChevronRight className="w-3.5 h-3.5" />
+                          )}
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onSelectSection('mail');
+                            onSelectGrantFolder(mb.grantId, null);
+                            onCloseMobile();
+                          }}
+                          className="flex-1 min-w-0 flex items-center justify-between gap-1.5 text-left text-xs font-medium"
+                        >
+                          <span className="truncate">{mb.email}</span>
+                          {folders.length > 0 && (
+                            <span className="text-[10px] font-mono tabular-nums text-slate-400 dark:text-slate-500 shrink-0">
+                              {folders.length}
+                            </span>
+                          )}
+                        </button>
+                      </div>
+
+                      {isExpanded && (
+                        <div className="pl-5 pr-1 space-y-0.5 border-l border-slate-200 dark:border-slate-800 ml-3">
+                          {folders.length === 0 ? (
+                            <div className="px-2 py-1 text-[11px] text-slate-400 dark:text-slate-500 flex items-center justify-between gap-2">
+                              <span>Loading folders...</span>
+                              <button
+                                type="button"
+                                onClick={onSyncAllNow}
+                                className="text-blue-700 dark:text-blue-400 hover:underline"
+                              >
+                                Sync
+                              </button>
+                            </div>
+                          ) : (
+                            folders.map((folder) => {
+                              const folderActive =
+                                section === 'mail' &&
+                                activeGrantFilter === mb.grantId &&
+                                activeGrantFolderId === folder.id;
+                              const badge =
+                                typeof folder.unreadCount === 'number' && folder.unreadCount > 0
+                                  ? folder.unreadCount
+                                  : typeof folder.totalCount === 'number' && folder.totalCount > 0
+                                  ? folder.totalCount
+                                  : null;
+                              return (
+                                <button
+                                  key={`${mb.grantId}:${folder.id}`}
+                                  type="button"
+                                  onClick={() => {
+                                    onSelectSection('mail');
+                                    onSelectGrantFolder(mb.grantId, folder.id);
+                                    onCloseMobile();
+                                  }}
+                                  className={`w-full flex items-center justify-between gap-2 px-2 py-1 text-xs rounded-md transition-colors ${
+                                    folderActive
+                                      ? 'bg-blue-50 dark:bg-blue-950/50 text-blue-700 dark:text-blue-300 font-medium'
+                                      : 'text-slate-600 dark:text-slate-400 hover:text-slate-900 dark:hover:text-slate-100 hover:bg-slate-200/40 dark:hover:bg-slate-800/40'
+                                  }`}
+                                >
+                                  <span className="flex items-center gap-1.5 min-w-0">
+                                    {folder.mappedFolder === 'trash' ? (
+                                      <Trash2 className="w-3 h-3 shrink-0 text-slate-400" />
+                                    ) : (
+                                      <Folder className="w-3 h-3 shrink-0 text-slate-400" />
+                                    )}
+                                    <span className="truncate">{folder.name}</span>
+                                  </span>
+                                  {badge !== null && (
+                                    <span className="text-[11px] font-mono tabular-nums text-slate-500 dark:text-slate-400 shrink-0">
+                                      {badge}
+                                    </span>
+                                  )}
+                                </button>
+                              );
+                            })
+                          )}
+                        </div>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* Smart Folders */}
@@ -324,7 +464,10 @@ export function Sidebar({
             {smartItems.map((item) => {
               const Icon = item.icon;
               const active =
-                section === 'mail' && !activeCustomRuleId && activeSmartFolder === item.id;
+                section === 'mail' &&
+                !activeGrantFilter &&
+                !activeCustomRuleId &&
+                activeSmartFolder === item.id;
               return (
                 <button
                   key={item.id}
@@ -429,6 +572,7 @@ export function Sidebar({
                   <option value="inbox">Inbox</option>
                   <option value="sent">Sent</option>
                   <option value="drafts">Drafts</option>
+                  <option value="trash">Trash</option>
                 </select>
               </label>
               <div className="flex justify-end gap-1.5">

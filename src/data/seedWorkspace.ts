@@ -42,6 +42,20 @@ Every payload in this thread is sealed with AES-256-GCM end-to-end encryption.
 Best,
 Elena Rostova
 Chief Security Officer`,
+    htmlBody: `<div style="font-family: system-ui, -apple-system, sans-serif; line-height: 1.6;">
+  <p>Hi team,</p>
+  <p>All <strong>EU-West</strong> and <strong>US-East</strong> HSM key shards passed automated verification this morning with <strong>zero drift</strong> across our PostgreSQL read replicas.</p>
+  <div style="margin: 14px 0; padding: 12px 16px; border-left: 3px solid #1d4ed8; background: #f8fafc; border-radius: 6px; color: #0f172a;">
+    <strong style="display:block; margin-bottom:6px;">Action items before 16:00 UTC</strong>
+    <ol style="margin: 0; padding-left: 18px;">
+      <li>Review the attached <strong>SOC2 Type II</strong> audit bundle in Encrypted Vault.</li>
+      <li>Confirm DKIM selector rotation for <code>mail.webmailclient.ai</code> and <code>acme-corp.io</code>.</li>
+      <li>Approve the Kubernetes HorizontalPodAutoscaler ceiling increase for peak European morning traffic.</li>
+    </ol>
+  </div>
+  <p>Every payload in this thread is sealed with <strong>AES-256-GCM</strong> end-to-end encryption.</p>
+  <p style="margin-top: 16px;">Best,<br/><strong>Elena Rostova</strong><br/><span style="color: #64748b; font-size: 13px;">Chief Security Officer · webmailclient.ai</span></p>
+</div>`,
     encryptedPayload: '9fK2mP8qR4vW7xZ1bN5cM0jH3gF6dS9aL2kP8oI5uY7tR4eW1qA3sD6fG8hJ0kL2mN4bV6cX8zQ1wE3rT5yU7iO9pA2sD4fG6hJ8kL0==',
     iv: 'mQ7xR9vN2bK4pL8z',
     keyFingerprint: 'A4F8-92C1-7B03-E64D-19A2',

@@ -1,4 +1,4 @@
-export type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive' | 'snoozed';
+export type MailFolder = 'inbox' | 'sent' | 'drafts' | 'archive' | 'snoozed' | 'trash';
 export type SmartFolderType = 'priority' | 'encrypted' | 'team' | 'updates' | 'general';
 export type MailPriority = 'high' | 'normal' | 'low';
 export type TaskStatus = 'todo' | 'in_progress' | 'done' | 'archived';
@@ -13,7 +13,8 @@ export type WorkspaceSection =
   | 'calendar'
   | 'collaboration'
   | 'api'
-  | 'architecture';
+  | 'architecture'
+  | 'settings';
 
 export interface EmailAttachment {
   id: string;
@@ -33,16 +34,22 @@ export interface EmailMessage {
   subject: string;
   preview: string;
   body: string;
+  htmlBody?: string;
   encryptedPayload: string;
   iv: string;
   keyFingerprint: string;
   folder: MailFolder;
+  trashedFromFolder?: MailFolder;
   smartFolder: SmartFolderType;
   isEncrypted: boolean;
   isRead: boolean;
   isStarred: boolean;
   priority: MailPriority;
   domain: string;
+  grantId?: string;
+  mailboxEmail?: string;
+  nylasMessageId?: string;
+  nylasFolders?: string[];
   attachments?: EmailAttachment[];
   createdAt: string;
   updatedAt: string;
@@ -168,6 +175,16 @@ export interface ApiKeyRecord {
 
 export type NylasProvider = 'auto' | 'google' | 'microsoft' | 'imap' | 'icloud' | 'yahoo';
 
+export interface NylasFolder {
+  id: string;
+  grantId: string;
+  name: string;
+  systemFolder?: string;
+  totalCount?: number;
+  unreadCount?: number;
+  mappedFolder?: MailFolder;
+}
+
 export interface ConnectedMailbox {
   grantId: string;
   email: string;
@@ -177,6 +194,7 @@ export interface ConnectedMailbox {
   connectedAt: string;
   lastSyncedAt?: string;
   messageCount?: number;
+  folders?: NylasFolder[];
 }
 
 export interface NylasAgentAccount {

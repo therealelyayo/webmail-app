@@ -1,6 +1,14 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import { Lock, Send, Unlock, X } from 'lucide-react';
 import type { ConnectedMailbox, CustomDomainConfig } from '../types/workspace';
+
+export interface ComposeInitialDraft {
+  mode?: 'new' | 'reply' | 'forward' | 'draft';
+  recipientEmail?: string;
+  subject?: string;
+  body?: string;
+  grantId?: string;
+}
 
 interface ComposeModalProps {
   open: boolean;
@@ -8,6 +16,8 @@ interface ComposeModalProps {
   domains: CustomDomainConfig[];
   connectedMailboxes: ConnectedMailbox[];
   activeMailboxGrantId: string | null;
+  defaultSignature?: string;
+  initialDraft?: ComposeInitialDraft | null;
   isOffline: boolean;
   onSend: (input: {
     recipientEmail: string;
@@ -27,6 +37,8 @@ export function ComposeModal({
   domains,
   connectedMailboxes,
   activeMailboxGrantId,
+  defaultSignature = '',
+  initialDraft = null,
   isOffline,
   onSend,
 }: ComposeModalProps) {
@@ -41,7 +53,42 @@ export function ComposeModal({
   const [error, setError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
 
+  useEffect(() => {
+    if (!open) return;
+    setError(null);
+    const sig = defaultSignature.trim();
+    const baseBody = initialDraft?.body ?? '';
+    const nextBody =
+      sig && initialDraft?.mode !== 'draft' && !baseBody.includes(sig)
+        ? baseBody
+          ? `${baseBody}\n\n--\n${sig}`
+          : `\n\n--\n${sig}`
+        : baseBody;
+
+    setRecipientEmail(initialDraft?.recipientEmail ?? '');
+    setSubject(initialDraft?.subject ?? '');
+    setBody(nextBody);
+
+    const targetGrant = initialDraft?.grantId || activeMailboxGrantId;
+    if (targetGrant && connectedMailboxes.some((m) => m.grantId === targetGrant)) {
+      setSenderSelection(`nylas:${targetGrant}`);
+    } else if (connectedMailboxes[0]) {
+      setSenderSelection(`nylas:${connectedMailboxes[0].grantId}`);
+    } else {
+      setSenderSelection(`domain:${domains[0]?.domain || 'webmailclient.ai'}`);
+    }
+  }, [open, initialDraft, defaultSignature, activeMailboxGrantId, connectedMailboxes, domains]);
+
   if (!open) return null;
+
+  const dialogTitle =
+    initialDraft?.mode === 'forward'
+      ? 'Forward Message'
+      : initialDraft?.mode === 'reply'
+      ? 'Reply'
+      : initialDraft?.mode === 'draft'
+      ? 'Edit Draft'
+      : 'New Message';
 
   const submitForm = async (folder: 'sent' | 'drafts') => {
     setError(null);
@@ -101,7 +148,7 @@ export function ComposeModal({
               id="compose-dialog-title"
               className="font-display text-base font-semibold text-slate-900 dark:text-white"
             >
-              New Message
+              {dialogTitle}
             </h2>
             <p className="text-xs text-slate-500 dark:text-slate-400">
               {isEncrypted
@@ -182,7 +229,7 @@ export function ComposeModal({
           <label className="block text-xs font-medium text-slate-600 dark:text-slate-400">
             Message Body
             <textarea
-              rows={6}
+              rows={7}
               value={body}
               onChange={(e) => setBody(e.target.value)}
               placeholder="Write your confidential message..."

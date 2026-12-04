@@ -6,7 +6,7 @@ import { ApiAuditView } from './components/ApiAuditView';
 import { ArchitectureView } from './components/ArchitectureView';
 import { CalendarTasksView } from './components/CalendarTasksView';
 import { CollaborationView } from './components/CollaborationView';
-import { ComposeModal } from './components/ComposeModal';
+import { ComposeModal, type ComposeInitialDraft } from './components/ComposeModal';
 import { DocumentAnalyzerView } from './components/DocumentAnalyzerView';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { LiveTranslatorView } from './components/LiveTranslatorView';
@@ -17,6 +17,7 @@ import { PortalPasswordGate } from './components/PortalPasswordGate';
 import { PortalPasswordModal } from './components/PortalPasswordModal';
 import { ProductWebsite } from './components/ProductWebsite';
 import { PublicNylasConnectView } from './components/PublicNylasConnectView';
+import { SettingsView } from './components/SettingsView';
 import { Sidebar } from './components/Sidebar';
 import { useWorkspace } from './hooks/useWorkspace';
 import { resolveSiteMode, type SiteMode } from './lib/domains';
@@ -60,6 +61,7 @@ function UnlockedPortalWorkspace({
   const initialMailboxParams =
     typeof window !== 'undefined' ? parseMailboxConnectQueryParams(window.location.search) : { openModal: false };
   const [composeOpen, setComposeOpen] = useState(false);
+  const [composeDraft, setComposeDraft] = useState<ComposeInitialDraft | null>(null);
   const [nylasModalOpen, setNylasModalOpen] = useState(initialMailboxParams.openModal);
   const [nylasInitialEmail] = useState<string | undefined>(initialMailboxParams.email);
   const [nylasInitialProvider] = useState(initialMailboxParams.provider);
@@ -81,6 +83,12 @@ function UnlockedPortalWorkspace({
   const activeCustomRule =
     ws.smartRules.find((r) => r.id === ws.activeCustomRuleId) ?? null;
 
+  const activeGrantMailbox =
+    ws.connectedMailboxes.find((m) => m.grantId === ws.activeGrantFilter) ?? null;
+
+  const activeGrantFolder =
+    activeGrantMailbox?.folders?.find((f) => f.id === ws.activeGrantFolderId) ?? null;
+
   return (
     <div className="h-screen w-screen overflow-hidden flex bg-white dark:bg-[#0B0F17] text-slate-900 dark:text-slate-100">
       <Sidebar
@@ -89,25 +97,44 @@ function UnlockedPortalWorkspace({
         activeFolder={ws.activeFolder}
         activeSmartFolder={ws.activeSmartFolder}
         activeCustomRuleId={ws.activeCustomRuleId}
+        activeGrantFilter={ws.activeGrantFilter}
+        activeGrantFolderId={ws.activeGrantFolderId}
         onSelectMailFolder={(folder) => {
           ws.setActiveFolder(folder);
           ws.setActiveSmartFolder('all');
           ws.setActiveCustomRuleId(null);
+          ws.setActiveGrantFilter(null);
+          ws.setActiveGrantFolderId(null);
         }}
         onSelectSmartFolder={(smart) => {
           ws.setActiveSmartFolder(smart);
           ws.setActiveCustomRuleId(null);
+          ws.setActiveGrantFilter(null);
+          ws.setActiveGrantFolderId(null);
         }}
         onSelectCustomRule={(ruleId) => {
           ws.setActiveCustomRuleId(ruleId);
           ws.setActiveSmartFolder('all');
+          ws.setActiveGrantFilter(null);
+          ws.setActiveGrantFolderId(null);
+        }}
+        onSelectGrantFolder={(grantId, folderId) => {
+          ws.setActiveGrantFilter(grantId);
+          ws.setActiveGrantFolderId(folderId);
+          ws.setActiveSmartFolder('all');
+          ws.setActiveCustomRuleId(null);
         }}
         folderCounts={ws.folderCounts}
         smartRules={ws.smartRules}
         connectedMailboxes={ws.connectedMailboxes}
+        syncingAll={ws.syncingAllMailboxes}
+        onSyncAllNow={() => void ws.syncAllNylasMailboxes()}
         onOpenNylasModal={() => setNylasModalOpen(true)}
         onCreateSmartRule={(rule) => void ws.createSmartRule(rule)}
-        onOpenCompose={() => setComposeOpen(true)}
+        onOpenCompose={() => {
+          setComposeDraft(null);
+          setComposeOpen(true);
+        }}
         theme={ws.prefs.theme}
         onToggleTheme={() => ws.setTheme(ws.prefs.theme === 'dark' ? 'light' : 'dark')}
         isOffline={ws.isOffline}
@@ -177,11 +204,44 @@ function UnlockedPortalWorkspace({
             activeFolder={ws.activeFolder}
             activeSmartFolder={ws.activeSmartFolder}
             activeCustomRule={activeCustomRule}
+            activeGrantMailbox={activeGrantMailbox}
+            activeGrantFolder={activeGrantFolder}
+            onClearGrantFilter={() => {
+              ws.setActiveGrantFilter(null);
+              ws.setActiveGrantFolderId(null);
+            }}
             density={ws.prefs.density}
+            theme={ws.prefs.theme}
+            htmlEmailEnabled={ws.prefs.htmlEmailEnabled}
+            loadRemoteImages={ws.prefs.loadRemoteImages}
             isOffline={ws.isOffline}
+            syncingAll={ws.syncingAllMailboxes}
+            onSyncAllNow={() => void ws.syncAllNylasMailboxes()}
             onUpdateMessage={(id, patch) => void ws.updateMessageState(id, patch)}
-            onDeleteMessage={(id) => void ws.deleteMessage(id)}
+            onDeleteMessage={(id, options) => void ws.deleteMessage(id, options)}
+            onRestoreFromTrash={(id) => void ws.restoreFromTrash(id)}
+            onEmptyTrash={() => void ws.emptyTrash()}
             onQuickReply={(input) => ws.sendEmail({ ...input, folder: 'sent' })}
+            onForwardMessage={(msg) => {
+              setComposeDraft({
+                mode: 'forward',
+                recipientEmail: '',
+                subject: msg.subject.startsWith('Fwd:') ? msg.subject : `Fwd: ${msg.subject}`,
+                body: `\n\n---------- Forwarded message ----------\nFrom: ${msg.senderName} <${msg.senderEmail}>\nDate: ${new Date(msg.createdAt).toLocaleString()}\nSubject: ${msg.subject}\n\n${msg.body}`,
+                grantId: msg.grantId,
+              });
+              setComposeOpen(true);
+            }}
+            onEditDraft={(msg) => {
+              setComposeDraft({
+                mode: 'draft',
+                recipientEmail: msg.recipientEmail,
+                subject: msg.subject,
+                body: msg.body,
+                grantId: msg.grantId,
+              });
+              setComposeOpen(true);
+            }}
             onConvertToTask={(msg) => {
               void ws.createTask({
                 title: `Follow up: ${msg.subject}`,
@@ -209,7 +269,10 @@ function UnlockedPortalWorkspace({
             onToggleSmartRule={ws.toggleSmartRule}
             onDeleteSmartRule={ws.deleteSmartRule}
             onApplySmartFilters={ws.applySmartFilters}
-            onOpenCompose={() => setComposeOpen(true)}
+            onOpenCompose={() => {
+              setComposeDraft(null);
+              setComposeOpen(true);
+            }}
           />
         )}
 
@@ -327,14 +390,43 @@ function UnlockedPortalWorkspace({
         )}
 
         {ws.section === 'architecture' && <ArchitectureView />}
+
+        {ws.section === 'settings' && (
+          <SettingsView
+            prefs={ws.prefs}
+            onUpdatePrefs={ws.updatePrefs}
+            onSetTheme={ws.setTheme}
+            onSetDensity={ws.setDensity}
+            connectedMailboxes={ws.connectedMailboxes}
+            syncingAll={ws.syncingAllMailboxes}
+            lastSyncAllAt={ws.lastSyncAllAt}
+            onSyncAllNow={() => void ws.syncAllNylasMailboxes()}
+            onOpenNylasModal={() => setNylasModalOpen(true)}
+            trashCount={ws.folderCounts.trash}
+            onEmptyTrash={() => void ws.emptyTrash()}
+            isOffline={ws.isOffline}
+            offlineQueueCount={ws.offlineQueueCount}
+            onToggleOffline={() => void ws.toggleOfflineMode()}
+            userEmail={ws.currentUserEmail}
+            isSignedIn={Boolean(ws.firebaseUser)}
+            onSignIn={() => void ws.handleGoogleSignIn()}
+            onSignOut={() => void ws.handleSignOut()}
+            onOpenPortalPassword={() => setPasswordModalOpen(true)}
+          />
+        )}
       </main>
 
       <ComposeModal
         open={composeOpen}
-        onClose={() => setComposeOpen(false)}
+        onClose={() => {
+          setComposeOpen(false);
+          setComposeDraft(null);
+        }}
         domains={ws.domains}
         connectedMailboxes={ws.connectedMailboxes}
         activeMailboxGrantId={ws.activeMailboxGrantId}
+        defaultSignature={ws.prefs.defaultSignature}
+        initialDraft={composeDraft}
         isOffline={ws.isOffline}
         onSend={ws.sendEmail}
       />
@@ -405,7 +497,7 @@ function AppShell() {
   // Portal unlock token held strictly in React memory (never persisted to localStorage/sessionStorage)
   const [portalToken, setPortalToken] = useState<string>('');
   const [portalStatusLoading, setPortalStatusLoading] = useState<boolean>(true);
-  const [passwordConfigured, setPasswordConfigured] = useState<boolean>(false);
+  const [passwordConfigured, setPasswordConfigured] = useState<boolean>(true);
   const [envManaged, setEnvManaged] = useState<boolean>(false);
 
   useEffect(() => {

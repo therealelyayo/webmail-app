@@ -227,24 +227,56 @@ export function applySmartFiltersToMailbox(
   };
 }
 
+export type SearchScope = 'all' | 'subject' | 'sender' | 'content';
+export type MailSortOrder = 'newest' | 'oldest' | 'unread' | 'sender';
+
 export interface MailFilterOptions {
   folder?: MailFolder | 'all';
   smartFolder?: SmartFolderType | 'all';
   customRule?: SmartFolderRule | null;
+  grantId?: string | null;
+  grantFolderId?: string | null;
+  grantFolderMapped?: MailFolder | null;
   searchQuery?: string;
+  searchScope?: SearchScope;
+  searchAllFolders?: boolean;
   onlyUnread?: boolean;
   onlyEncrypted?: boolean;
   onlyStarred?: boolean;
+  onlyAttachments?: boolean;
+  sortBy?: MailSortOrder;
 }
 
 export function filterMessages(messages: EmailMessage[], options: MailFilterOptions): EmailMessage[] {
   const q = (options.searchQuery || '').trim().toLowerCase();
+  const scope: SearchScope = options.searchScope ?? 'all';
+  const sortBy: MailSortOrder = options.sortBy ?? 'newest';
+  const ignoreFolderForGlobalSearch = Boolean(q && options.searchAllFolders);
 
   return messages
     .filter((msg) => {
-      if (options.customRule) {
+      if (ignoreFolderForGlobalSearch) {
+        if (msg.folder === 'trash' && options.folder !== 'trash') return false;
+      } else if (options.grantId) {
+        // Grant-scoped filtering (when user clicks a specific connected Nylas grant mailbox or one of its folders)
+        if (msg.grantId !== options.grantId) return false;
+        if (options.grantFolderId) {
+          const targetId = options.grantFolderId.toLowerCase();
+          const hasExactFolder =
+            Array.isArray(msg.nylasFolders) &&
+            msg.nylasFolders.some((f) => f.toLowerCase() === targetId);
+          const matchesMapped = options.grantFolderMapped
+            ? msg.folder === options.grantFolderMapped
+            : false;
+          if (!hasExactFolder && !matchesMapped) return false;
+        } else if (msg.folder === 'trash') {
+          return false;
+        }
+      } else if (options.customRule) {
+        if (msg.folder === 'trash') return false;
         if (!matchesCustomRule(msg, options.customRule)) return false;
       } else if (options.smartFolder && options.smartFolder !== 'all') {
+        if (msg.folder === 'trash') return false;
         if (options.smartFolder === 'encrypted') {
           if (!msg.isEncrypted) return false;
         } else if (msg.smartFolder !== options.smartFolder) {
@@ -252,20 +284,44 @@ export function filterMessages(messages: EmailMessage[], options: MailFilterOpti
         }
       } else if (options.folder && options.folder !== 'all') {
         if (msg.folder !== options.folder) return false;
+      } else if (msg.folder === 'trash') {
+        return false;
       }
 
       if (options.onlyUnread && msg.isRead) return false;
       if (options.onlyEncrypted && !msg.isEncrypted) return false;
       if (options.onlyStarred && !msg.isStarred) return false;
+      if (options.onlyAttachments && (!msg.attachments || msg.attachments.length === 0)) return false;
 
       if (q) {
-        const hay = `${msg.subject} ${msg.senderName} ${msg.senderEmail} ${msg.recipientEmail} ${msg.preview} ${msg.body} ${msg.domain}`.toLowerCase();
-        if (!hay.includes(q)) return false;
+        let hay = '';
+        if (scope === 'subject') {
+          hay = msg.subject;
+        } else if (scope === 'sender') {
+          hay = `${msg.senderName} ${msg.senderEmail} ${msg.domain}`;
+        } else if (scope === 'content') {
+          hay = `${msg.preview} ${msg.body}`;
+        } else {
+          hay = `${msg.subject} ${msg.senderName} ${msg.senderEmail} ${msg.recipientEmail} ${msg.preview} ${msg.body} ${msg.domain}`;
+        }
+        if (!hay.toLowerCase().includes(q)) return false;
       }
 
       return true;
     })
-    .sort((a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime());
+    .sort((a, b) => {
+      if (sortBy === 'oldest') {
+        return new Date(a.createdAt).getTime() - new Date(b.createdAt).getTime();
+      }
+      if (sortBy === 'unread') {
+        if (a.isRead !== b.isRead) return a.isRead ? 1 : -1;
+        return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+      }
+      if (sortBy === 'sender') {
+        return a.senderName.localeCompare(b.senderName);
+      }
+      return new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime();
+    });
 }
 
 export interface FolderCounts {
@@ -275,6 +331,7 @@ export interface FolderCounts {
   drafts: number;
   snoozed: number;
   archive: number;
+  trash: number;
   priority: number;
   encrypted: number;
   team: number;
@@ -289,6 +346,7 @@ export function computeFolderCounts(messages: EmailMessage[]): FolderCounts {
     drafts: 0,
     snoozed: 0,
     archive: 0,
+    trash: 0,
     priority: 0,
     encrypted: 0,
     team: 0,
@@ -296,6 +354,11 @@ export function computeFolderCounts(messages: EmailMessage[]): FolderCounts {
   };
 
   for (const m of messages) {
+    if (m.folder === 'trash') {
+      counts.trash += 1;
+      continue;
+    }
+
     if (m.folder === 'inbox') {
       counts.inbox += 1;
       if (!m.isRead) counts.inboxUnread += 1;

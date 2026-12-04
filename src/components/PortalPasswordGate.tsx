@@ -4,7 +4,7 @@ import { PORTAL_DOMAIN, PRODUCT_WEBSITE_DOMAIN } from '../lib/domains';
 
 interface PortalPasswordGateProps {
   loading: boolean;
-  passwordConfigured: boolean;
+  passwordConfigured?: boolean;
   envManaged: boolean;
   theme: 'light' | 'dark';
   onToggleTheme: () => void;
@@ -14,7 +14,6 @@ interface PortalPasswordGateProps {
 
 export function PortalPasswordGate({
   loading,
-  passwordConfigured,
   envManaged,
   theme,
   onToggleTheme,
@@ -22,39 +21,25 @@ export function PortalPasswordGate({
   onOpenWebsite,
 }: PortalPasswordGateProps) {
   const [password, setPassword] = useState('');
-  const [confirmPassword, setConfirmPassword] = useState('');
   const [showPassword, setShowPassword] = useState(false);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const isSetupMode = !passwordConfigured;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     setError(null);
 
-    if (isSetupMode) {
-      if (password.length < 8) {
-        setError('Portal password must be at least 8 characters long.');
-        return;
-      }
-      if (password !== confirmPassword) {
-        setError('Passwords do not match. Re-enter both fields.');
-        return;
-      }
-    } else if (!password) {
+    if (!password) {
       setError('Enter the portal password to continue.');
       return;
     }
 
     setSubmitting(true);
     try {
-      const endpoint = isSetupMode ? '/api/v1/portal-auth/setup' : '/api/v1/portal-auth/unlock';
-      const body = isSetupMode ? { password, confirmPassword } : { password };
-      const res = await fetch(endpoint, {
+      const res = await fetch('/api/v1/portal-auth/unlock', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify(body),
+        body: JSON.stringify({ password }),
       });
       const json = (await res.json().catch(() => ({}))) as {
         unlocked?: boolean;
@@ -70,7 +55,6 @@ export function PortalPasswordGate({
       }
 
       setPassword('');
-      setConfirmPassword('');
       onAuthenticated({
         portalToken: json.portalToken,
         envManaged: Boolean(json.envManaged),
@@ -125,14 +109,10 @@ export function PortalPasswordGate({
               {PORTAL_DOMAIN} · Server-Verified Portal Access
             </p>
             <h1 className="font-display text-3xl sm:text-4xl font-bold tracking-tight text-slate-900 dark:text-white leading-[1.12] [text-wrap:balance]">
-              {isSetupMode
-                ? 'Set a password to lock your encrypted mail portal.'
-                : 'Enter the portal password to open your workspace.'}
+              Enter the portal password to open your workspace.
             </h1>
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              {isSetupMode
-                ? 'No portal password is configured yet. Choose a passphrase of at least 8 characters to protect your inbox, Nylas agent accounts, and API controls. Passwords are hashed on the server with salted scrypt.'
-                : 'This workspace is protected by a server-verified portal gate. Mailboxes, agent grants, and scoped API tokens remain sealed until access is verified.'}
+              This workspace is protected by a server-verified portal gate. Mailboxes, agent grants, and scoped API tokens remain sealed until access is verified.
             </p>
 
             <div className="pt-4 border-t border-slate-200 dark:border-slate-800 space-y-2.5 text-xs text-slate-600 dark:text-slate-400">
@@ -149,7 +129,7 @@ export function PortalPasswordGate({
                 <span>
                   {envManaged
                     ? 'Managed via PORTAL_ACCESS_PASSWORD environment secret'
-                    : 'Can be locked or rotated from the portal sidebar or PORTAL_ACCESS_PASSWORD secret'}
+                    : 'Server-enforced portal password · can be locked or rotated from Settings'}
                 </span>
               </div>
             </div>
@@ -160,16 +140,10 @@ export function PortalPasswordGate({
             <div className="p-7 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521] space-y-6">
               <div className="space-y-1">
                 <h2 className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                  {loading
-                    ? 'Checking portal security...'
-                    : isSetupMode
-                      ? 'Create Portal Password'
-                      : 'Portal Password Required'}
+                  {loading ? 'Checking portal security...' : 'Portal Password Required'}
                 </h2>
                 <p className="text-xs text-slate-500 dark:text-slate-400">
-                  {isSetupMode
-                    ? 'This password is stored only as a cryptographic hash on the server.'
-                    : `Authenticate to access ${PORTAL_DOMAIN}.`}
+                  Authenticate to access {PORTAL_DOMAIN}.
                 </p>
               </div>
 
@@ -193,19 +167,19 @@ export function PortalPasswordGate({
                       htmlFor="portal-password-input"
                       className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                     >
-                      {isSetupMode ? 'New Portal Password' : 'Portal Password'}
+                      Portal Password
                     </label>
                     <div className="relative">
                       <input
                         id="portal-password-input"
                         type={showPassword ? 'text' : 'password'}
-                        autoComplete={isSetupMode ? 'new-password' : 'current-password'}
+                        autoComplete="current-password"
                         required
-                        minLength={isSetupMode ? 8 : 1}
+                        minLength={1}
                         maxLength={128}
                         value={password}
                         onChange={(e) => setPassword(e.target.value)}
-                        placeholder={isSetupMode ? 'At least 8 characters' : 'Enter portal password'}
+                        placeholder="Enter portal password"
                         className="w-full pl-3.5 pr-10 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
                       />
                       <button
@@ -219,41 +193,12 @@ export function PortalPasswordGate({
                     </div>
                   </div>
 
-                  {isSetupMode && (
-                    <div className="space-y-1.5">
-                      <label
-                        htmlFor="portal-password-confirm"
-                        className="block text-xs font-medium text-slate-700 dark:text-slate-300"
-                      >
-                        Confirm Portal Password
-                      </label>
-                      <input
-                        id="portal-password-confirm"
-                        type={showPassword ? 'text' : 'password'}
-                        autoComplete="new-password"
-                        required
-                        minLength={8}
-                        maxLength={128}
-                        value={confirmPassword}
-                        onChange={(e) => setConfirmPassword(e.target.value)}
-                        placeholder="Re-enter portal password"
-                        className="w-full px-3.5 py-2.5 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
-                      />
-                    </div>
-                  )}
-
                   <button
                     type="submit"
                     disabled={submitting}
                     className="w-full py-2.5 px-4 text-sm font-medium text-white bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 rounded-lg transition-colors whitespace-nowrap"
                   >
-                    {submitting
-                      ? isSetupMode
-                        ? 'Saving Password...'
-                        : 'Verifying...'
-                      : isSetupMode
-                        ? 'Set Password & Enter Portal'
-                        : 'Sign In to Portal'}
+                    {submitting ? 'Verifying...' : 'Sign In to Portal'}
                   </button>
                 </form>
               )}

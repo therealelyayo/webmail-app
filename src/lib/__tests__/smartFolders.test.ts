@@ -229,11 +229,114 @@ test('evaluateSmartFiltersForMessage and previewRuleMatches identify target fold
   assert.equal(preview[0].id, 'm1');
 });
 
-test('computeFolderCounts returns accurate counts for folders and smart filters', () => {
+test('computeFolderCounts returns accurate counts for folders, trash, and smart filters', () => {
   const counts = computeFolderCounts(sampleMessages);
   assert.equal(counts.inbox, 2);
   assert.equal(counts.inboxUnread, 1);
   assert.equal(counts.sent, 1);
+  assert.equal(counts.trash, 0);
   assert.equal(counts.encrypted, 2);
   assert.equal(counts.priority, 1);
+
+  const withTrash: EmailMessage[] = [
+    ...sampleMessages,
+    {
+      ...sampleMessages[0],
+      id: 'm4-trashed',
+      folder: 'trash',
+      trashedFromFolder: 'inbox',
+    },
+  ];
+  const trashCounts = computeFolderCounts(withTrash);
+  assert.equal(trashCounts.trash, 1);
+  assert.equal(trashCounts.inbox, 2);
+  assert.equal(trashCounts.priority, 1);
+  assert.equal(filterMessages(withTrash, { folder: 'inbox' }).length, 2);
+  assert.equal(filterMessages(withTrash, { folder: 'trash' }).length, 1);
+  assert.equal(filterMessages(withTrash, { smartFolder: 'priority' }).length, 1);
 });
+
+test('filterMessages supports per-grant and per-grant-folder filtering', () => {
+  const grantMessages: EmailMessage[] = [
+    {
+      ...sampleMessages[0],
+      id: 'g1-inbox',
+      grantId: 'grant-1',
+      nylasFolders: ['fld_inbox_1'],
+      folder: 'inbox',
+    },
+    {
+      ...sampleMessages[1],
+      id: 'g1-archive',
+      grantId: 'grant-1',
+      nylasFolders: ['fld_archive_1'],
+      folder: 'archive',
+    },
+    {
+      ...sampleMessages[2],
+      id: 'g2-sent',
+      grantId: 'grant-2',
+      nylasFolders: ['fld_sent_2'],
+      folder: 'sent',
+    },
+  ];
+
+  const allGrant1 = filterMessages(grantMessages, { grantId: 'grant-1' });
+  assert.equal(allGrant1.length, 2);
+
+  const onlyArchive = filterMessages(grantMessages, {
+    grantId: 'grant-1',
+    grantFolderId: 'fld_archive_1',
+    grantFolderMapped: 'archive',
+  });
+  assert.equal(onlyArchive.length, 1);
+  assert.equal(onlyArchive[0].id, 'g1-archive');
+});
+
+test('filterMessages supports scoped search (subject, sender, content), all-folder search, attachments, and sorting', () => {
+  const bySubject = filterMessages(sampleMessages, {
+    searchQuery: 'SOC2',
+    searchScope: 'subject',
+  });
+  assert.equal(bySubject.length, 0);
+
+  const byContent = filterMessages(sampleMessages, {
+    searchQuery: 'SOC2',
+    searchScope: 'content',
+  });
+  assert.equal(byContent.length, 1);
+  assert.equal(byContent[0].id, 'm1');
+
+  const bySender = filterMessages(sampleMessages, {
+    searchQuery: 'nordicops',
+    searchScope: 'sender',
+  });
+  assert.equal(bySender.length, 1);
+  assert.equal(bySender[0].id, 'm3');
+
+  const acrossFolders = filterMessages(sampleMessages, {
+    folder: 'inbox',
+    searchQuery: 'Roadmap',
+    searchAllFolders: true,
+  });
+  assert.equal(acrossFolders.length, 1);
+  assert.equal(acrossFolders[0].id, 'm3');
+
+  const oldestFirst = filterMessages(sampleMessages, { sortBy: 'oldest' });
+  assert.equal(oldestFirst[0].id, 'm2');
+
+  const unreadFirst = filterMessages(sampleMessages, { sortBy: 'unread' });
+  assert.equal(unreadFirst[0].id, 'm1');
+
+  const withAttachment: EmailMessage[] = [
+    ...sampleMessages,
+    {
+      ...sampleMessages[0],
+      id: 'm-att',
+      attachments: [{ id: 'a1', name: 'spec.pdf', sizeKb: 120, provider: 'Vault', encrypted: true }],
+    },
+  ];
+  assert.equal(filterMessages(withAttachment, { onlyAttachments: true }).length, 1);
+});
+
+

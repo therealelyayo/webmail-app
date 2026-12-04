@@ -69,10 +69,15 @@ const OUTBOX_KEY = 'webmailclient_offline_outbox_v1';
 const PREFS_KEY = 'webmailclient_prefs_v1';
 const DEFAULT_VAULT_PASSPHRASE = 'webmailclient-team-vault-2026';
 
-interface StoredPrefs {
+export interface StoredPrefs {
   theme: 'light' | 'dark';
   density: 'comfortable' | 'compact';
   widgets: DashboardWidgetsConfig;
+  autoSyncEnabled: boolean;
+  syncIntervalSeconds: number;
+  htmlEmailEnabled: boolean;
+  loadRemoteImages: boolean;
+  defaultSignature: string;
 }
 
 const DEFAULT_WIDGETS: DashboardWidgetsConfig = {
@@ -84,21 +89,44 @@ const DEFAULT_WIDGETS: DashboardWidgetsConfig = {
   automatedReports: true,
 };
 
+const DEFAULT_PREFS: StoredPrefs = {
+  theme: 'light',
+  density: 'comfortable',
+  widgets: DEFAULT_WIDGETS,
+  autoSyncEnabled: true,
+  syncIntervalSeconds: 5,
+  htmlEmailEnabled: true,
+  loadRemoteImages: true,
+  defaultSignature: '',
+};
+
 function loadStoredPrefs(): StoredPrefs {
   try {
     const raw = localStorage.getItem(PREFS_KEY);
     if (raw) {
       const parsed = JSON.parse(raw) as Partial<StoredPrefs>;
+      const interval =
+        typeof parsed.syncIntervalSeconds === 'number' &&
+        Number.isFinite(parsed.syncIntervalSeconds) &&
+        parsed.syncIntervalSeconds >= 5 &&
+        parsed.syncIntervalSeconds <= 300
+          ? Math.round(parsed.syncIntervalSeconds)
+          : 5;
       return {
         theme: parsed.theme === 'dark' ? 'dark' : 'light',
         density: parsed.density === 'compact' ? 'compact' : 'comfortable',
         widgets: { ...DEFAULT_WIDGETS, ...(parsed.widgets ?? {}) },
+        autoSyncEnabled: parsed.autoSyncEnabled !== false,
+        syncIntervalSeconds: interval,
+        htmlEmailEnabled: parsed.htmlEmailEnabled !== false,
+        loadRemoteImages: parsed.loadRemoteImages !== false,
+        defaultSignature: typeof parsed.defaultSignature === 'string' ? parsed.defaultSignature.slice(0, 600) : '',
       };
     }
   } catch {
     // ignore storage errors
   }
-  return { theme: 'light', density: 'comfortable', widgets: DEFAULT_WIDGETS };
+  return DEFAULT_PREFS;
 }
 
 function loadOfflineCache<T>(field: string, fallback: T): T {
@@ -118,6 +146,8 @@ export function useWorkspace(portalToken = '') {
   const [activeFolder, setActiveFolder] = useState<MailFolder | 'all'>('inbox');
   const [activeSmartFolder, setActiveSmartFolder] = useState<SmartFolderType | 'all'>('all');
   const [activeCustomRuleId, setActiveCustomRuleId] = useState<string | null>(null);
+  const [activeGrantFilter, setActiveGrantFilter] = useState<string | null>(null);
+  const [activeGrantFolderId, setActiveGrantFolderId] = useState<string | null>(null);
 
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
   const [authReady, setAuthReady] = useState(false);
@@ -179,6 +209,9 @@ export function useWorkspace(portalToken = '') {
   const [nylasError, setNylasError] = useState<string | null>(null);
   const [generatedNylasUrl, setGeneratedNylasUrl] = useState<string | null>(null);
   const [generatedNylasConnectUrl, setGeneratedNylasConnectUrl] = useState<string | null>(null);
+  const [syncingAllMailboxes, setSyncingAllMailboxes] = useState(false);
+  const [lastSyncAllAt, setLastSyncAllAt] = useState<string | null>(null);
+  const isSyncingAllRef = useRef(false);
   const [agentAccounts, setAgentAccounts] = useState<NylasAgentAccount[]>([]);
   const [agentAccountsSummary, setAgentAccountsSummary] = useState({
     totalGrants: 0,
@@ -857,6 +890,66 @@ export function useWorkspace(portalToken = '') {
     [isOffline, jwtToken, refreshJwtToken, showToast]
   );
 
+  const syncAllNylasMailboxes = useCallback(
+    async (options?: { silent?: boolean }) => {
+      if (isOffline || isSyncingAllRef.current) return;
+      const token = jwtToken || (await refreshJwtToken());
+      if (!token) return;
+      isSyncingAllRef.current = true;
+      if (!options?.silent) setSyncingAllMailboxes(true);
+      try {
+        const res = await fetch('/api/v1/nylas/sync-all', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${token}` },
+        });
+        if (!res.ok) return;
+        const json = (await res.json().catch(() => ({}))) as {
+          syncedTotal?: number;
+          mailboxes?: ConnectedMailbox[];
+          messages?: EmailMessage[];
+          syncedAt?: string;
+        };
+        if (Array.isArray(json.mailboxes)) {
+          setConnectedMailboxes(json.mailboxes);
+        }
+        if (Array.isArray(json.messages)) {
+          setMessages(json.messages);
+        }
+        setLastSyncAllAt(json.syncedAt || new Date().toISOString());
+        if (!options?.silent) {
+          showToast(`Synced all folders across ${json.mailboxes?.length ?? 0} mailboxes.`);
+        }
+      } catch {
+        // silent background retry on next interval
+      } finally {
+        isSyncingAllRef.current = false;
+        if (!options?.silent) setSyncingAllMailboxes(false);
+      }
+    },
+    [isOffline, jwtToken, refreshJwtToken, showToast]
+  );
+
+  // Automatic polling across all connected grant mailboxes & all folders (default: every 5 seconds)
+  useEffect(() => {
+    if (isOffline || !jwtToken || !prefs.autoSyncEnabled || connectedMailboxes.length === 0) {
+      return;
+    }
+    const intervalMs = Math.max(5, prefs.syncIntervalSeconds) * 1000;
+    // Initial sync immediately once grants & JWT are ready
+    void syncAllNylasMailboxes({ silent: true });
+    const timer = window.setInterval(() => {
+      void syncAllNylasMailboxes({ silent: true });
+    }, intervalMs);
+    return () => window.clearInterval(timer);
+  }, [
+    isOffline,
+    jwtToken,
+    prefs.autoSyncEnabled,
+    prefs.syncIntervalSeconds,
+    connectedMailboxes.length,
+    syncAllNylasMailboxes,
+  ]);
+
   const generateNylasAuthUrl = useCallback(
     async (provider: NylasProvider, loginHint?: string): Promise<string | null> => {
       setNylasError(null);
@@ -1160,11 +1253,37 @@ export function useWorkspace(portalToken = '') {
   );
 
   const deleteMessage = useCallback(
-    async (id: string) => {
+    async (id: string, options?: { permanent?: boolean }) => {
+      const target = messages.find((m) => m.id === id);
+      const shouldPermanentDelete = Boolean(options?.permanent || target?.folder === 'trash');
+
+      if (!shouldPermanentDelete && target) {
+        const now = new Date().toISOString();
+        setMessages((prev) =>
+          prev.map((m) =>
+            m.id === id
+              ? { ...m, trashedFromFolder: m.folder, folder: 'trash', updatedAt: now }
+              : m
+          )
+        );
+        if (!isOffline && jwtToken) {
+          try {
+            await fetch(`/api/v1/messages/${encodeURIComponent(id)}`, {
+              method: 'DELETE',
+              headers: { Authorization: `Bearer ${jwtToken}` },
+            });
+          } catch {
+            // optimistic retained
+          }
+        }
+        showToast('Moved message to Trash.');
+        return;
+      }
+
       setMessages((prev) => prev.filter((m) => m.id !== id));
       if (!isOffline && jwtToken) {
         try {
-          await fetch(`/api/v1/messages/${encodeURIComponent(id)}`, {
+          await fetch(`/api/v1/messages/${encodeURIComponent(id)}?permanent=true`, {
             method: 'DELETE',
             headers: { Authorization: `Bearer ${jwtToken}` },
           });
@@ -1172,10 +1291,40 @@ export function useWorkspace(portalToken = '') {
           // optimistic retained
         }
       }
-      showToast('Message removed.');
+      showToast('Message permanently deleted.');
     },
-    [isOffline, jwtToken, showToast]
+    [isOffline, jwtToken, messages, showToast]
   );
+
+  const restoreFromTrash = useCallback(
+    async (id: string) => {
+      const target = messages.find((m) => m.id === id);
+      const restoreFolder: MailFolder =
+        target?.trashedFromFolder && target.trashedFromFolder !== 'trash'
+          ? target.trashedFromFolder
+          : 'inbox';
+      await updateMessageState(id, { folder: restoreFolder });
+      showToast(`Restored message to ${restoreFolder.charAt(0).toUpperCase() + restoreFolder.slice(1)}.`);
+    },
+    [messages, showToast, updateMessageState]
+  );
+
+  const emptyTrash = useCallback(async () => {
+    const trashCount = messages.filter((m) => m.folder === 'trash').length;
+    if (trashCount === 0) return;
+    setMessages((prev) => prev.filter((m) => m.folder !== 'trash'));
+    if (!isOffline && jwtToken) {
+      try {
+        await fetch('/api/v1/messages/trash/empty', {
+          method: 'POST',
+          headers: { Authorization: `Bearer ${jwtToken}` },
+        });
+      } catch {
+        // optimistic retained
+      }
+    }
+    showToast(`Permanently deleted ${trashCount} ${trashCount === 1 ? 'message' : 'messages'} from Trash.`);
+  }, [isOffline, jwtToken, messages, showToast]);
 
   const createSmartRule = useCallback(
     async (input: {
@@ -1734,6 +1883,7 @@ export function useWorkspace(portalToken = '') {
     prefs,
     setTheme: (theme: 'light' | 'dark') => setPrefs((p) => ({ ...p, theme })),
     setDensity: (density: 'comfortable' | 'compact') => setPrefs((p) => ({ ...p, density })),
+    updatePrefs: (patch: Partial<StoredPrefs>) => setPrefs((p) => ({ ...p, ...patch })),
     toggleWidget: (key: keyof DashboardWidgetsConfig) =>
       setPrefs((p) => ({ ...p, widgets: { ...p.widgets, [key]: !p.widgets[key] } })),
     section,
@@ -1744,6 +1894,10 @@ export function useWorkspace(portalToken = '') {
     setActiveSmartFolder,
     activeCustomRuleId,
     setActiveCustomRuleId,
+    activeGrantFilter,
+    setActiveGrantFilter,
+    activeGrantFolderId,
+    setActiveGrantFolderId,
     firebaseUser,
     authReady,
     authError,
@@ -1764,6 +1918,9 @@ export function useWorkspace(portalToken = '') {
     generateNylasAuthUrl,
     connectNylasMailbox,
     syncNylasMailbox,
+    syncAllNylasMailboxes,
+    syncingAllMailboxes,
+    lastSyncAllAt,
     disconnectNylasMailbox,
     agentAccounts,
     agentAccountsSummary,
@@ -1796,6 +1953,8 @@ export function useWorkspace(portalToken = '') {
     sendEmail,
     updateMessageState,
     deleteMessage,
+    restoreFromTrash,
+    emptyTrash,
     createSmartRule,
     toggleSmartRule,
     deleteSmartRule,
