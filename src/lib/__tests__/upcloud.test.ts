@@ -43,11 +43,15 @@ test('buildUpCloudCloudInit generates hardened bash bootstrap script with swap +
     appUrl: 'https://portal.webmailclient.ai',
     nylasClientId: 'client_123',
     nylasApiKey: 'key_456',
+    portalAccessPassword: 'secret-portal-pass',
+    geminiApiKey: 'gemini-test-key',
     hostPort: 80,
     containerPort: 8080,
   });
   assert.match(cloudInit, /^#!\/bin\/bash/);
   assert.match(cloudInit, /chmod 600 \/etc\/webmailclient\/app\.env/);
+  assert.match(cloudInit, /PORTAL_ACCESS_PASSWORD=secret-portal-pass/);
+  assert.match(cloudInit, /GEMINI_API_KEY=gemini-test-key/);
   assert.match(cloudInit, /fallocate -l 2G \/swapfile/);
   assert.match(cloudInit, /\/etc\/webmailclient\/Caddyfile/);
   assert.match(cloudInit, /portal\.webmailclient\.ai/);

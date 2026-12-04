@@ -16,9 +16,11 @@ import { OverviewDashboard } from './components/OverviewDashboard';
 import { PortalPasswordGate } from './components/PortalPasswordGate';
 import { PortalPasswordModal } from './components/PortalPasswordModal';
 import { ProductWebsite } from './components/ProductWebsite';
+import { PublicNylasConnectView } from './components/PublicNylasConnectView';
 import { Sidebar } from './components/Sidebar';
 import { useWorkspace } from './hooks/useWorkspace';
 import { resolveSiteMode, type SiteMode } from './lib/domains';
+import { parseMailboxConnectQueryParams } from './lib/nylas';
 
 const PREFS_KEY = 'webmailclient_prefs_v1';
 
@@ -55,8 +57,12 @@ function UnlockedPortalWorkspace({
   onThemeSync,
 }: UnlockedPortalProps) {
   const ws = useWorkspace(portalToken);
+  const initialMailboxParams =
+    typeof window !== 'undefined' ? parseMailboxConnectQueryParams(window.location.search) : { openModal: false };
   const [composeOpen, setComposeOpen] = useState(false);
-  const [nylasModalOpen, setNylasModalOpen] = useState(false);
+  const [nylasModalOpen, setNylasModalOpen] = useState(initialMailboxParams.openModal);
+  const [nylasInitialEmail] = useState<string | undefined>(initialMailboxParams.email);
+  const [nylasInitialProvider] = useState(initialMailboxParams.provider);
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
 
@@ -343,6 +349,10 @@ function UnlockedPortalWorkspace({
         activeMailboxGrantId={ws.activeMailboxGrantId}
         loading={ws.nylasLoading}
         error={ws.nylasError}
+        generatedUrl={ws.generatedNylasUrl}
+        initialEmail={nylasInitialEmail}
+        initialProvider={nylasInitialProvider}
+        onGenerateUrl={ws.generateNylasAuthUrl}
         onConnect={ws.connectNylasMailbox}
         onSyncMailbox={(grantId) => ws.syncNylasMailbox(grantId)}
         onSelectMailbox={ws.setActiveMailboxGrantId}
@@ -383,6 +393,13 @@ function AppShell() {
   const [theme, setTheme] = useState<'light' | 'dark'>(() => readInitialTheme());
   const [pendingSection, setPendingSection] = useState<'mail' | 'agents' | 'api' | undefined>(
     undefined
+  );
+
+  // Public add-mailbox / connect-mailbox URL params bypass the portal password gate and launch Nylas Grant directly
+  const [publicConnectParams, setPublicConnectParams] = useState(() =>
+    typeof window !== 'undefined'
+      ? parseMailboxConnectQueryParams(window.location.search)
+      : { openModal: false }
   );
 
   // Portal unlock token held strictly in React memory (never persisted to localStorage/sessionStorage)
@@ -470,6 +487,21 @@ function AppShell() {
     setPortalToken('');
     setPasswordConfigured(true);
   }, []);
+
+  if (publicConnectParams.openModal && !portalToken) {
+    return (
+      <PublicNylasConnectView
+        email={publicConnectParams.email}
+        provider={publicConnectParams.provider}
+        onOpenPortal={() => {
+          setPublicConnectParams({ openModal: false });
+          if (window.location.search) {
+            window.history.replaceState({}, '', '/');
+          }
+        }}
+      />
+    );
+  }
 
   if (siteMode === 'website') {
     return (

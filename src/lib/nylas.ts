@@ -83,6 +83,129 @@ export function buildNylasAuthUrl(params: {
   return `${base}/v3/connect/auth?${query.toString()}`;
 }
 
+/**
+ * Extracts and validates an optional email variable from query parameters
+ * (supports ?email=, ?login_hint=, and ?loginHint=).
+ */
+export function extractEmailFromQuery(query: {
+  email?: unknown;
+  login_hint?: unknown;
+  loginHint?: unknown;
+}): string | undefined {
+  const candidates = [query.email, query.login_hint, query.loginHint];
+  for (const raw of candidates) {
+    if (typeof raw !== 'string') continue;
+    const trimmed = raw.trim().slice(0, 254);
+    if (trimmed && /^[^\s@]+@[^\s@]+\.[^\s@]{2,}$/.test(trimmed)) {
+      return trimmed;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * Builds a reusable direct-connect URL (/api/v1/nylas/connect) that accepts email as a URL variable.
+ */
+export function buildDirectMailboxConnectUrl(params: {
+  origin: string;
+  email?: string;
+  provider?: NylasProvider;
+  usePlaceholderWhenEmpty?: boolean;
+}): string {
+  const cleanOrigin = params.origin.trim().replace(/\/+$/, '');
+  const email = params.email?.trim();
+  const provider =
+    params.provider && params.provider !== 'auto' && ALLOWED_NYLAS_PROVIDERS.includes(params.provider)
+      ? params.provider
+      : undefined;
+
+  if (email) {
+    const qs = new URLSearchParams();
+    qs.set('email', email);
+    if (provider) qs.set('provider', provider);
+    return `${cleanOrigin}/api/v1/nylas/connect?${qs.toString()}`;
+  }
+
+  if (params.usePlaceholderWhenEmpty) {
+    const providerSuffix = provider ? `&provider=${encodeURIComponent(provider)}` : '';
+    return `${cleanOrigin}/api/v1/nylas/connect?email={{email}}${providerSuffix}`;
+  }
+
+  return provider
+    ? `${cleanOrigin}/api/v1/nylas/connect?provider=${encodeURIComponent(provider)}`
+    : `${cleanOrigin}/api/v1/nylas/connect`;
+}
+
+/**
+ * Builds a password-free Add Mailbox URL (/add-mailbox) that accepts email and provider variables
+ * and redirects straight to the Nylas Hosted OAuth grant page.
+ */
+export function buildPortalAddMailboxUrl(params: {
+  origin: string;
+  email?: string;
+  provider?: NylasProvider;
+  usePlaceholderWhenEmpty?: boolean;
+}): string {
+  const cleanOrigin = params.origin.trim().replace(/\/+$/, '');
+  const email = params.email?.trim();
+  const provider =
+    params.provider && params.provider !== 'auto' && ALLOWED_NYLAS_PROVIDERS.includes(params.provider)
+      ? params.provider
+      : undefined;
+
+  if (email) {
+    const qs = new URLSearchParams({ email });
+    if (provider) qs.set('provider', provider);
+    return `${cleanOrigin}/add-mailbox?${qs.toString()}`;
+  }
+
+  if (params.usePlaceholderWhenEmpty) {
+    const providerSuffix = provider ? `&provider=${encodeURIComponent(provider)}` : '';
+    return `${cleanOrigin}/add-mailbox?email={{email}}${providerSuffix}`;
+  }
+
+  return provider
+    ? `${cleanOrigin}/add-mailbox?provider=${encodeURIComponent(provider)}`
+    : `${cleanOrigin}/add-mailbox`;
+}
+
+/**
+ * Parses URL query parameters (e.g. ?addMailbox=1&email=alice@company.com&provider=google)
+ * to pre-fill and optionally auto-open the Add Mailbox modal.
+ */
+export function parseMailboxConnectQueryParams(search: string): {
+  openModal: boolean;
+  email?: string;
+  provider?: NylasProvider;
+} {
+  const qs = new URLSearchParams(search.startsWith('?') ? search.slice(1) : search);
+  const email = extractEmailFromQuery({
+    email: qs.get('email') ?? undefined,
+    login_hint: qs.get('login_hint') ?? undefined,
+    loginHint: qs.get('loginHint') ?? undefined,
+  });
+
+  const rawProvider = (qs.get('provider') || '').trim().toLowerCase();
+  const provider = (ALLOWED_NYLAS_PROVIDERS as readonly string[]).includes(rawProvider)
+    ? (rawProvider as NylasProvider)
+    : undefined;
+
+  const isTruthyFlag = (val: string | null) =>
+    val !== null && ['1', 'true', 'yes', 'open'].includes(val.trim().toLowerCase());
+
+  const explicitOpen =
+    isTruthyFlag(qs.get('addMailbox')) ||
+    isTruthyFlag(qs.get('connectMailbox')) ||
+    isTruthyFlag(qs.get('connect')) ||
+    (qs.get('action') || '').trim().toLowerCase() === 'add-mailbox';
+
+  return {
+    openModal: explicitOpen || Boolean(email),
+    email,
+    provider,
+  };
+}
+
 export interface NylasParticipant {
   name?: string;
   email?: string;

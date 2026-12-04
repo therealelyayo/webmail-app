@@ -47,6 +47,7 @@ export interface UpCloudCloudInitOptions {
   nylasApiUri?: string;
   jwtSecret?: string;
   portalAccessPassword?: string;
+  geminiApiKey?: string;
   hostPort?: number;
   containerPort?: number;
 }
@@ -210,6 +211,7 @@ export function buildUpCloudCloudInit(options: UpCloudCloudInitOptions): string 
     `NYLAS_API_URI=${sanitizeEnvValue(options.nylasApiUri) || 'https://api.us.nylas.com'}`,
     `JWT_SECRET=${sanitizeEnvValue(options.jwtSecret)}`,
     `PORTAL_ACCESS_PASSWORD=${sanitizeEnvValue(options.portalAccessPassword)}`,
+    `GEMINI_API_KEY=${sanitizeEnvValue(options.geminiApiKey)}`,
   ].join('\n');
 
   const caddyContent = buildCaddyfile({

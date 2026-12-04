@@ -177,6 +177,8 @@ export function useWorkspace(portalToken = '') {
   const [activeMailboxGrantId, setActiveMailboxGrantId] = useState<string | null>(null);
   const [nylasLoading, setNylasLoading] = useState(false);
   const [nylasError, setNylasError] = useState<string | null>(null);
+  const [generatedNylasUrl, setGeneratedNylasUrl] = useState<string | null>(null);
+  const [generatedNylasConnectUrl, setGeneratedNylasConnectUrl] = useState<string | null>(null);
   const [agentAccounts, setAgentAccounts] = useState<NylasAgentAccount[]>([]);
   const [agentAccountsSummary, setAgentAccountsSummary] = useState({
     totalGrants: 0,
@@ -855,17 +857,21 @@ export function useWorkspace(portalToken = '') {
     [isOffline, jwtToken, refreshJwtToken, showToast]
   );
 
-  const connectNylasMailbox = useCallback(
-    async (provider: NylasProvider, loginHint?: string) => {
+  const generateNylasAuthUrl = useCallback(
+    async (provider: NylasProvider, loginHint?: string): Promise<string | null> => {
       setNylasError(null);
       setNylasLoading(true);
       try {
         const params = new URLSearchParams({ provider });
-        if (loginHint) params.set('loginHint', loginHint);
+        const cleanedEmail = loginHint?.trim();
+        if (cleanedEmail) {
+          params.set('email', cleanedEmail);
+        }
         const res = await fetch(`/api/v1/nylas/auth-url?${params.toString()}`);
         const json = (await res.json().catch(() => ({}))) as {
           configured?: boolean;
           url?: string | null;
+          connectUrl?: string | null;
           callbackUrl?: string;
           detail?: string;
         };
@@ -875,30 +881,42 @@ export function useWorkspace(portalToken = '') {
         if (json.callbackUrl) {
           setNylasCallbackUrl(json.callbackUrl);
         }
+        if (json.connectUrl) {
+          setGeneratedNylasConnectUrl(json.connectUrl);
+        }
         if (!res.ok || !json.url) {
+          setGeneratedNylasUrl(null);
           setNylasError(
             json.detail ||
               'Configure NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets before connecting.'
           );
-          return;
+          return null;
         }
-
-        // Open Nylas Hosted OAuth URL directly in popup (never a container route)
-        const popup = window.open(
-          json.url,
-          'nylas_oauth_popup',
-          'width=600,height=720,noopener=no'
-        );
-        if (!popup) {
-          setNylasError('Popup was blocked by the browser. Allow popups for this site and click again.');
-        }
+        setGeneratedNylasUrl(json.url);
+        return json.url;
       } catch {
+        setGeneratedNylasUrl(null);
         setNylasError('Unable to reach the Nylas OAuth endpoint.');
+        return null;
       } finally {
         setNylasLoading(false);
       }
     },
     []
+  );
+
+  const connectNylasMailbox = useCallback(
+    async (provider: NylasProvider, loginHint?: string) => {
+      const url = await generateNylasAuthUrl(provider, loginHint);
+      if (url) {
+        showToast(
+          loginHint?.trim()
+            ? `Generated Nylas connect URL for ${loginHint.trim()}.`
+            : 'Generated Nylas Hosted OAuth URL.'
+        );
+      }
+    },
+    [generateNylasAuthUrl, showToast]
   );
 
   const disconnectNylasMailbox = useCallback(
@@ -1741,6 +1759,9 @@ export function useWorkspace(portalToken = '') {
     setActiveMailboxGrantId,
     nylasLoading,
     nylasError,
+    generatedNylasUrl,
+    generatedNylasConnectUrl,
+    generateNylasAuthUrl,
     connectNylasMailbox,
     syncNylasMailbox,
     disconnectNylasMailbox,

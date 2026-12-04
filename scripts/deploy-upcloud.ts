@@ -90,6 +90,8 @@ async function main() {
     nylasApiKey: process.env.NYLAS_API_KEY,
     nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
     jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
+    portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
+    geminiApiKey: process.env.GEMINI_API_KEY,
     hostPort: 80,
     containerPort: 8080,
   });

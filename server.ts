@@ -25,8 +25,11 @@ import {
 import { extractBearerToken, signWorkspaceToken, verifyWorkspaceToken, type WorkspaceJwtPayload } from './src/lib/jwt.ts';
 import {
   ALLOWED_NYLAS_PROVIDERS,
+  buildDirectMailboxConnectUrl,
   buildNylasAgentAccountPayload,
   buildNylasAuthUrl,
+  buildPortalAddMailboxUrl,
+  extractEmailFromQuery,
   formatNylasSendPayload,
   getNylasCallbackUrl,
   normalizeNylasGrant,
@@ -189,26 +192,33 @@ function getNylasConfig() {
 function renderOAuthPopupHtml(payload: Record<string, unknown>, messageText: string): string {
   const safeJson = JSON.stringify(payload).replace(/</g, '\\u003c').replace(/>/g, '\\u003e');
   const safeText = messageText.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
+  const isSuccess = payload.type === 'NYLAS_OAUTH_SUCCESS';
   return `<!doctype html>
 <html lang="en">
 <head>
   <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <title>Nylas Authentication — webmailclient.ai</title>
   <style>
-    body { font-family: system-ui, -apple-system, sans-serif; padding: 32px; color: #0f172a; background: #f8fafc; }
-    p { font-size: 14px; color: #334155; }
+    body { font-family: system-ui, -apple-system, sans-serif; margin: 0; min-height: 100vh; display: flex; align-items: center; justify-content: center; padding: 24px; color: #0f172a; background: #f8fafc; }
+    .card { max-width: 440px; width: 100%; background: #ffffff; border: 1px solid #e2e8f0; border-radius: 12px; padding: 28px; box-shadow: 0 10px 30px rgba(15,23,42,0.06); }
+    h1 { margin: 0 0 8px; font-size: 18px; color: ${isSuccess ? '#047857' : '#b91c1c'}; }
+    p { margin: 0 0 18px; font-size: 14px; line-height: 1.5; color: #334155; }
+    a { display: inline-block; padding: 9px 14px; font-size: 13px; font-weight: 600; text-decoration: none; border-radius: 8px; background: #1d4ed8; color: #ffffff; }
   </style>
 </head>
 <body>
-  <p>${safeText}</p>
+  <div class="card">
+    <h1>${isSuccess ? 'Mailbox Connected' : 'Connection Not Completed'}</h1>
+    <p>${safeText}</p>
+    <a href="/">Open webmailclient.ai Portal</a>
+  </div>
   <script>
     (function() {
       var data = ${safeJson};
       if (window.opener) {
         window.opener.postMessage(data, '*');
         window.close();
-      } else {
-        window.location.href = '/';
       }
     })();
   </script>
@@ -1271,14 +1281,34 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       const provider: NylasProvider = (ALLOWED_NYLAS_PROVIDERS as readonly string[]).includes(rawProvider)
         ? (rawProvider as NylasProvider)
         : 'auto';
-      const loginHint = typeof req.query.loginHint === 'string' ? sanitizeString(req.query.loginHint, 254) : undefined;
+      const loginHint = extractEmailFromQuery({
+        email: req.query.email,
+        login_hint: req.query.login_hint,
+        loginHint: req.query.loginHint,
+      });
+      const origin = new URL(cfg.callbackUrl).origin;
+      const connectUrl = buildDirectMailboxConnectUrl({
+        origin,
+        email: loginHint,
+        provider,
+        usePlaceholderWhenEmpty: true,
+      });
+      const portalUrl = buildPortalAddMailboxUrl({
+        origin,
+        email: loginHint,
+        provider,
+        usePlaceholderWhenEmpty: true,
+      });
 
       if (!cfg.configured) {
         res.status(200).json({
           configured: false,
           url: null,
+          connectUrl,
+          portalUrl,
           callbackUrl: cfg.callbackUrl,
           provider,
+          email: loginHint || null,
           detail: `Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets and register ${cfg.callbackUrl} as an Authorized Redirect URI in the Nylas Dashboard.`,
         });
         return;
@@ -1311,11 +1341,97 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         requestId: authReq.requestId,
       });
 
-      res.json({ configured: true, url, state, callbackUrl: cfg.callbackUrl, provider });
+      res.json({
+        configured: true,
+        url,
+        connectUrl,
+        portalUrl,
+        state,
+        callbackUrl: cfg.callbackUrl,
+        provider,
+        email: loginHint || null,
+      });
     } catch (err) {
       next(err);
     }
   });
+
+  // Direct shareable connect endpoint: pass ?email=user@domain.com&provider=google to redirect straight to Nylas Grant page (no portal password required)
+  const handleNylasDirectConnect = (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const cfg = getNylasConfig();
+      const rawProvider = typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : 'auto';
+      const provider: NylasProvider = (ALLOWED_NYLAS_PROVIDERS as readonly string[]).includes(rawProvider)
+        ? (rawProvider as NylasProvider)
+        : 'auto';
+      const email = extractEmailFromQuery({
+        email: req.query.email,
+        login_hint: req.query.login_hint,
+        loginHint: req.query.loginHint,
+      });
+      const wantsJson = typeof req.query.mode === 'string' && req.query.mode.trim().toLowerCase() === 'json';
+
+      if (!cfg.configured) {
+        if (wantsJson) {
+          res.status(503).json({
+            configured: false,
+            url: null,
+            provider,
+            email: email || null,
+            detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in server environment secrets before connecting mailboxes.',
+          });
+          return;
+        }
+        res
+          .status(503)
+          .type('html')
+          .send(
+            `<!doctype html><html lang="en"><head><meta charset="utf-8"/><title>Nylas Not Configured</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 20px;color:#0f172a"><h2>Nylas OAuth Not Configured</h2><p>Set <code>NYLAS_CLIENT_ID</code> and <code>NYLAS_API_KEY</code> in server environment secrets before connecting mailboxes.</p></body></html>`
+          );
+        return;
+      }
+
+      pruneExpiredNylasStates();
+      const state = crypto.randomBytes(24).toString('hex');
+      pendingNylasStates.set(state, {
+        redirectUri: cfg.callbackUrl,
+        provider,
+        createdAt: Date.now(),
+      });
+
+      const url = buildNylasAuthUrl({
+        apiBase: cfg.apiBase,
+        clientId: cfg.clientId,
+        redirectUri: cfg.callbackUrl,
+        state,
+        provider,
+        loginHint: email,
+      });
+
+      recordAudit({
+        actorEmail: email || 'anonymous',
+        action: 'NYLAS_DIRECT_CONNECT_REDIRECT',
+        resource: req.path || '/api/v1/nylas/connect',
+        method: 'GET',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      if (wantsJson) {
+        res.json({ configured: true, url, state, provider, email: email || null, callbackUrl: cfg.callbackUrl });
+        return;
+      }
+      res.redirect(302, url);
+    } catch (err) {
+      next(err);
+    }
+  };
+
+  app.get('/api/v1/nylas/connect', handleNylasDirectConnect);
+  app.get('/add-mailbox', handleNylasDirectConnect);
+  app.get('/connect', handleNylasDirectConnect);
 
   const handleNylasCallback = async (req: Request, res: Response) => {
     const authReq = req as AuthenticatedRequest;
@@ -1978,6 +2094,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
         jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
         portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
+        geminiApiKey: process.env.GEMINI_API_KEY,
         hostPort: 80,
         containerPort: 8080,
       });
@@ -2201,6 +2318,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
         jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
         portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
+        geminiApiKey: process.env.GEMINI_API_KEY,
         hostPort: 80,
         containerPort: 8080,
       });

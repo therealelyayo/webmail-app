@@ -1,14 +1,18 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
+  buildDirectMailboxConnectUrl,
   buildNylasAgentAccountPayload,
   buildNylasAuthUrl,
+  buildPortalAddMailboxUrl,
+  extractEmailFromQuery,
   filterNylasAgentAccounts,
   formatNylasSendPayload,
   getNylasCallbackUrl,
   mapNylasFoldersToMailFolder,
   normalizeNylasGrant,
   normalizeNylasMessage,
+  parseMailboxConnectQueryParams,
   resolveNylasApiBase,
   stripHtmlToPlainText,
 } from '../nylas.ts';
@@ -48,6 +52,60 @@ test('buildNylasAuthUrl encodes provider, login_hint, state, and offline access'
   assert.equal(parsed.searchParams.get('state'), 'csrf_token_abc');
   assert.equal(parsed.searchParams.get('provider'), 'google');
   assert.equal(parsed.searchParams.get('login_hint'), 'elena@webmailclient.ai');
+});
+
+test('email variable helpers build direct connect / portal deep-link URLs and parse query params safely', () => {
+  assert.equal(extractEmailFromQuery({ email: '  alice@company.com ' }), 'alice@company.com');
+  assert.equal(extractEmailFromQuery({ login_hint: 'bob@acme.io' }), 'bob@acme.io');
+  assert.equal(extractEmailFromQuery({ email: 'not-an-email' }), undefined);
+
+  assert.equal(
+    buildDirectMailboxConnectUrl({
+      origin: 'https://portal.webmailclient.ai/',
+      email: 'alice@company.com',
+      provider: 'google',
+    }),
+    'https://portal.webmailclient.ai/api/v1/nylas/connect?email=alice%40company.com&provider=google'
+  );
+  assert.equal(
+    buildDirectMailboxConnectUrl({
+      origin: 'https://portal.webmailclient.ai',
+      provider: 'auto',
+      usePlaceholderWhenEmpty: true,
+    }),
+    'https://portal.webmailclient.ai/api/v1/nylas/connect?email={{email}}'
+  );
+
+  assert.equal(
+    buildPortalAddMailboxUrl({
+      origin: 'https://portal.webmailclient.ai',
+      email: 'alice@company.com',
+      provider: 'microsoft',
+    }),
+    'https://portal.webmailclient.ai/add-mailbox?email=alice%40company.com&provider=microsoft'
+  );
+
+  assert.deepEqual(
+    parseMailboxConnectQueryParams('?addMailbox=1&email=alice%40company.com&provider=google'),
+    {
+      openModal: true,
+      email: 'alice@company.com',
+      provider: 'google',
+    }
+  );
+  assert.deepEqual(
+    parseMailboxConnectQueryParams('?email=ops@webmailclient.ai'),
+    {
+      openModal: true,
+      email: 'ops@webmailclient.ai',
+      provider: undefined,
+    }
+  );
+  assert.deepEqual(parseMailboxConnectQueryParams(''), {
+    openModal: false,
+    email: undefined,
+    provider: undefined,
+  });
 });
 
 test('stripHtmlToPlainText removes scripts, styles, and tags cleanly', () => {
