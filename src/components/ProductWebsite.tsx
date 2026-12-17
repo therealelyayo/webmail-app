@@ -1,23 +1,26 @@
-import { useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import {
   ArrowRight,
   Check,
   ChevronDown,
   Copy,
+  CreditCard,
   Lock,
   Moon,
+  ShieldCheck,
   Sun,
 } from 'lucide-react';
 import heroArtwork from '../assets/images/hero_webmailclient_architecture_1796380975177.jpg';
 import workspaceArtwork from '../assets/images/service_encrypted_workspace_1796386096970.jpg';
 import infraArtwork from '../assets/images/service_agent_infrastructure_1796386096984.jpg';
 import {
-  buildDomainDnsRecords,
-  DEFAULT_UPCLOUD_IP,
   isProductionWebsiteHost,
   PORTAL_DOMAIN,
   PRODUCT_WEBSITE_DOMAIN,
 } from '../lib/domains';
+import { getSeoMetaForPath, resolveWebsitePage, type WebsitePageId } from '../lib/seo';
+import { InteractiveDemoSection } from './InteractiveDemoSection';
+import { SeoSubpages } from './SeoSubpages';
 
 interface ProductWebsiteProps {
   theme: 'light' | 'dark';
@@ -222,6 +225,17 @@ export function ProductWebsite({
   onToggleTheme,
   onEnterPortal,
 }: ProductWebsiteProps) {
+  const [activePage, setActivePage] = useState<WebsitePageId>(() =>
+    typeof window !== 'undefined' ? resolveWebsitePage(window.location.pathname) : 'home'
+  );
+  const [stripeEnabled, setStripeEnabled] = useState<boolean>(false);
+  const [checkoutBanner, setCheckoutBanner] = useState<'success' | 'canceled' | null>(() => {
+    if (typeof window === 'undefined') return null;
+    const status = new URLSearchParams(window.location.search).get('checkout');
+    if (status === 'success' || status === 'canceled') return status;
+    return null;
+  });
+
   const [heroLoaded, setHeroLoaded] = useState(true);
   const [workspaceImgLoaded, setWorkspaceImgLoaded] = useState(true);
   const [infraImgLoaded, setInfraImgLoaded] = useState(true);
@@ -234,7 +248,7 @@ export function ProductWebsite({
   const [contactEmail, setContactEmail] = useState('');
   const [contactCompany, setContactCompany] = useState('');
   const [contactDomain, setContactDomain] = useState('');
-  const [contactSeats, setContactSeats] = useState('10');
+  const [contactSeats, setContactSeats] = useState('5');
   const [submitting, setSubmitting] = useState(false);
   const [formError, setFormError] = useState<string | null>(null);
   const [submittedRecord, setSubmittedRecord] = useState<{
@@ -246,11 +260,95 @@ export function ProductWebsite({
     seats: number;
   } | null>(null);
 
-  const dnsRecords = buildDomainDnsRecords(DEFAULT_UPCLOUD_IP);
+  const managedDnsTemplate = [
+    {
+      type: 'A',
+      fqdn: PRODUCT_WEBSITE_DOMAIN,
+      target: 'Managed Edge / Assigned Node IPv4',
+      purpose: `Public Website (https://${PRODUCT_WEBSITE_DOMAIN})`,
+      ssl: "Auto TLS 1.3 (Let's Encrypt via Caddy)",
+    },
+    {
+      type: 'A',
+      fqdn: PORTAL_DOMAIN,
+      target: 'Isolated Portal IPv4 (provided on activation)',
+      purpose: `Encrypted Mail Portal & API (https://${PORTAL_DOMAIN})`,
+      ssl: "Auto TLS 1.3 + HSTS Preload",
+    },
+    {
+      type: 'TXT',
+      fqdn: 'yourdomain.com',
+      target: 'SPF + DKIM + DMARC verification records',
+      purpose: 'Verified custom-domain deliverability & sender authentication',
+      ssl: 'Automated DNS Health Check',
+    },
+  ];
+
   const onProdWebsite =
     typeof window !== 'undefined' && isProductionWebsiteHost(window.location.hostname);
   const currentFeature =
     FEATURE_MODULES.find((m) => m.id === activeTab) ?? FEATURE_MODULES[0];
+
+  useEffect(() => {
+    let active = true;
+    fetch('/api/v1/billing/config')
+      .then((res) => (res.ok ? res.json() : null))
+      .then((json: { data?: { stripeEnabled?: boolean } } | null) => {
+        if (active && json?.data?.stripeEnabled) {
+          setStripeEnabled(true);
+        }
+      })
+      .catch(() => undefined);
+    return () => {
+      active = false;
+    };
+  }, []);
+
+  useEffect(() => {
+    const pageToPath: Record<WebsitePageId, string> = {
+      home: '/',
+      'compare-proton': '/compare/proton',
+      'compare-tuta': '/compare/tuta',
+      security: '/security',
+      demo: '/demo',
+    };
+    const meta = getSeoMetaForPath(pageToPath[activePage]);
+    document.title = meta.title;
+  }, [activePage]);
+
+  useEffect(() => {
+    const onPopState = () => {
+      setActivePage(resolveWebsitePage(window.location.pathname));
+    };
+    window.addEventListener('popstate', onPopState);
+    return () => window.removeEventListener('popstate', onPopState);
+  }, []);
+
+  const navigateToPage = useCallback(
+    (page: WebsitePageId, hash?: string) => {
+      setActivePage(page);
+      const pathMap: Record<WebsitePageId, string> = {
+        home: onProdWebsite ? '/' : '/website',
+        'compare-proton': '/compare/proton',
+        'compare-tuta': '/compare/tuta',
+        security: '/security',
+        demo: '/demo',
+      };
+      const targetUrl = hash ? `${pathMap[page]}#${hash}` : pathMap[page];
+      if (typeof window !== 'undefined' && window.location.pathname + window.location.hash !== targetUrl) {
+        window.history.pushState({}, '', targetUrl);
+      }
+      if (hash) {
+        window.setTimeout(() => {
+          const el = document.getElementById(hash);
+          if (el) el.scrollIntoView({ behavior: 'smooth', block: 'start' });
+        }, 40);
+      } else {
+        window.scrollTo({ top: 0, behavior: 'smooth' });
+      }
+    },
+    [onProdWebsite]
+  );
 
   const handleOpenPortal = (section: 'mail' | 'agents' | 'api' = 'mail') => {
     if (onProdWebsite) {
@@ -262,6 +360,10 @@ export function ProductWebsite({
 
   const handleSelectPlan = (planId: PlanId) => {
     setSelectedPlan(planId);
+    if (activePage !== 'home') {
+      navigateToPage('home', 'start');
+      return;
+    }
     const el = document.getElementById('start');
     if (el) {
       el.scrollIntoView({ behavior: 'smooth', block: 'start' });
@@ -293,7 +395,7 @@ export function ProductWebsite({
     setFormError(null);
     setSubmitting(true);
     try {
-      const res = await fetch('/api/v1/service-inquiries', {
+      const res = await fetch('/api/v1/billing/checkout-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
@@ -307,20 +409,30 @@ export function ProductWebsite({
       });
       const json = (await res.json().catch(() => ({}))) as {
         data?: {
-          id: string;
-          email: string;
-          domain?: string;
-          plan: string;
-          billing: string;
-          seats: number;
+          mode?: 'stripe' | 'inquiry';
+          checkoutUrl?: string;
+          inquiry?: {
+            id: string;
+            email: string;
+            domain?: string;
+            plan: string;
+            billing: string;
+            seats: number;
+          };
         };
         detail?: string;
       };
       if (!res.ok || !json.data) {
-        setFormError(json.detail || 'Could not submit your provisioning request.');
+        setFormError(json.detail || 'Could not start checkout or provisioning.');
         return;
       }
-      setSubmittedRecord(json.data);
+      if (json.data.mode === 'stripe' && json.data.checkoutUrl) {
+        window.location.assign(json.data.checkoutUrl);
+        return;
+      }
+      if (json.data.inquiry) {
+        setSubmittedRecord(json.data.inquiry);
+      }
     } catch {
       setFormError('Network error while submitting your request. Please try again.');
     } finally {
@@ -333,102 +445,170 @@ export function ProductWebsite({
       {/* Strict 3-Zone Top Bar Contract */}
       <header className="sticky top-0 z-30 bg-white/95 dark:bg-[#0B0F17]/95 backdrop-blur border-b border-slate-200 dark:border-slate-800">
         <div className="max-w-6xl mx-auto px-6 h-16 flex items-center justify-between gap-8">
-          <a
-            href="#top"
+          <button
+            type="button"
+            onClick={() => navigateToPage('home')}
             className="font-display text-lg font-bold tracking-tight text-slate-900 dark:text-white whitespace-nowrap shrink-0"
           >
             {PRODUCT_WEBSITE_DOMAIN}
-          </a>
+          </button>
 
           <nav
             aria-label="Product website navigation"
-            className="hidden md:flex items-center gap-7 text-sm font-medium text-slate-600 dark:text-slate-300"
+            className="hidden md:flex items-center gap-6 text-sm font-medium text-slate-600 dark:text-slate-300"
           >
-            <a
-              href="#product"
-              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            <button
+              type="button"
+              onClick={() => navigateToPage('demo')}
+              className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+                activePage === 'demo' ? 'text-blue-700 dark:text-blue-400 font-semibold' : ''
+              }`}
             >
-              Product
-            </a>
-            <a
-              href="#capabilities"
-              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              Live Demo
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToPage('compare-proton')}
+              className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+                activePage === 'compare-proton' ? 'text-blue-700 dark:text-blue-400 font-semibold' : ''
+              }`}
             >
-              Capabilities
-            </a>
-            <a
-              href="#pricing"
-              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+              vs Proton
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToPage('compare-tuta')}
+              className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+                activePage === 'compare-tuta' ? 'text-blue-700 dark:text-blue-400 font-semibold' : ''
+              }`}
+            >
+              vs Tuta
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToPage('home', 'pricing')}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0"
             >
               Pricing
-            </a>
-            <a
-              href="#security"
-              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+            </button>
+            <button
+              type="button"
+              onClick={() => navigateToPage('security')}
+              className={`hover:text-slate-900 dark:hover:text-white transition-colors whitespace-nowrap shrink-0 ${
+                activePage === 'security' ? 'text-blue-700 dark:text-blue-400 font-semibold' : ''
+              }`}
             >
               Security
-            </a>
-            <a
-              href="#faq"
-              className="hover:text-slate-900 dark:hover:text-white hover:underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
-            >
-              FAQ
-            </a>
+            </button>
           </nav>
 
-          <div className="flex items-center shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => handleOpenPortal('mail')}
-              className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0"
+              className="hidden sm:inline-flex px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
             >
               Open Portal
+            </button>
+            <button
+              type="button"
+              onClick={() => handleSelectPlan('pro')}
+              className="px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0"
+            >
+              Start Now
             </button>
           </div>
         </div>
       </header>
 
       <main id="top" className="max-w-6xl mx-auto px-6">
+        {checkoutBanner === 'success' && (
+          <div
+            role="status"
+            className="mt-6 p-4 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-900 dark:text-emerald-200"
+          >
+            <span className="inline-flex items-center gap-2 font-medium">
+              <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+              Payment confirmed! Your encrypted workspace provisioning is active—check your email or sign in at {PORTAL_DOMAIN}.
+            </span>
+            <button
+              type="button"
+              onClick={() => setCheckoutBanner(null)}
+              className="underline font-medium"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {checkoutBanner === 'canceled' && (
+          <div
+            role="status"
+            className="mt-6 p-4 rounded-xl border border-amber-200 dark:border-amber-900 bg-amber-50 dark:bg-amber-950/30 flex flex-wrap items-center justify-between gap-3 text-xs text-amber-900 dark:text-amber-200"
+          >
+            <span>Checkout was canceled—no charge was made. Try the live browser sandbox below or pick any plan when ready.</span>
+            <button
+              type="button"
+              onClick={() => setCheckoutBanner(null)}
+              className="underline font-medium"
+            >
+              Dismiss
+            </button>
+          </div>
+        )}
+
+        {activePage !== 'home' ? (
+          <SeoSubpages
+            page={activePage}
+            onNavigate={navigateToPage}
+            onSelectPlan={handleSelectPlan}
+            onOpenPortal={handleOpenPortal}
+          />
+        ) : (
+        <>
         {/* 01. Proposition — Hero Section */}
         <section className="py-14 lg:py-20 space-y-10">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-stretch">
             <div className="lg:col-span-6 flex flex-col justify-between space-y-8">
               <div className="space-y-5">
-                <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Managed Encrypted Mail Service · Password-Protected Portal at {PORTAL_DOMAIN}
+                <p className="text-xs font-medium text-blue-700 dark:text-blue-400">
+                  Zero-Knowledge Team Webmail · Beyond Proton Mail &amp; Tuta
                 </p>
 
-                <h1 className="font-display font-bold tracking-tight text-slate-900 dark:text-white text-[clamp(2.25rem,4vw,3.45rem)] leading-[1.08] [text-wrap:balance]">
-                  Zero-knowledge webmail, agent inboxes, and team workflows delivered as a service.
+                <h1 className="font-display font-bold tracking-tight text-slate-900 dark:text-white text-[clamp(2.2rem,3.9vw,3.35rem)] leading-[1.08] [text-wrap:balance]">
+                  Encrypted team webmail with flat-rate seats, Nylas v3 sync, and zero Bridge headaches.
                 </h1>
 
                 <p className="text-base text-slate-600 dark:text-slate-300 leading-relaxed max-w-xl">
-                  webmailclient.ai hosts and operates your private mail portal on{' '}
-                  <span className="font-mono text-sm text-slate-900 dark:text-slate-100">
-                    {PORTAL_DOMAIN}
-                  </span>
-                  . Combine browser-side AES-256-GCM encryption, live Nylas v3 Agent Accounts,
-                  automated Smart Filters, WebSocket collaboration, and password-gated portal
-                  access on dedicated cloud infrastructure.
+                  Built for privacy-first founders and small teams outgrowing Proton or Tuta. Seal
+                  emails client-side with Web Crypto AES-256-GCM, unify Gmail/M365/IMAP and Nylas v3
+                  Agent Accounts, and collaborate over live WebSockets—starting at{' '}
+                  <strong className="text-slate-900 dark:text-white">$19/mo flat</strong>.
                 </p>
               </div>
 
-              <div className="flex flex-wrap items-center gap-5 pt-2">
-                <button
-                  type="button"
-                  onClick={() => handleOpenPortal('mail')}
+              <div className="flex flex-wrap items-center gap-4 pt-2">
+                <a
+                  href="#demo"
                   className="inline-flex items-center gap-2 px-5 py-2.5 text-sm font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors whitespace-nowrap shrink-0"
                 >
                   <Lock className="w-4 h-4" />
-                  <span>Access {PORTAL_DOMAIN}</span>
+                  <span>Try Live Encryption Sandbox</span>
                   <ArrowRight className="w-4 h-4" />
-                </button>
+                </a>
                 <a
                   href="#pricing"
-                  className="text-sm font-medium text-slate-700 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400 underline underline-offset-4 transition-colors whitespace-nowrap shrink-0"
+                  className="px-4 py-2.5 text-sm font-medium rounded-lg border border-slate-200 dark:border-slate-700 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 transition-colors whitespace-nowrap shrink-0"
                 >
-                  View Service Plans
+                  Plans ($19–$49/mo)
                 </a>
+                <button
+                  type="button"
+                  onClick={() => navigateToPage('compare-proton')}
+                  className="text-xs font-medium text-slate-600 dark:text-slate-400 hover:text-blue-700 dark:hover:text-blue-400 underline underline-offset-4 whitespace-nowrap shrink-0"
+                >
+                  Compare vs Proton &amp; Tuta
+                </button>
               </div>
             </div>
 
@@ -492,6 +672,12 @@ export function ProductWebsite({
             </div>
           </div>
         </section>
+
+        {/* Live Zero-Login Interactive Sandbox (AES-256-GCM + Smart Filters + Proton/Tuta Savings) */}
+        <InteractiveDemoSection
+          onSelectPlan={handleSelectPlan}
+          onOpenPortal={handleOpenPortal}
+        />
 
         {/* 02. Interactive Full Product Description — Inside the Portal */}
         <section
@@ -873,7 +1059,7 @@ export function ProductWebsite({
                   />
                 ) : (
                   <div className="w-full h-full flex items-center justify-center p-6 text-xs text-slate-500">
-                    Dedicated UpCloud Infrastructure · {DEFAULT_UPCLOUD_IP}
+                    Isolated UpCloud Infrastructure · Automatic TLS 1.3
                   </div>
                 )}
               </div>
@@ -882,23 +1068,33 @@ export function ProductWebsite({
             <div className="lg:col-span-7 flex flex-col justify-between space-y-6">
               <div className="space-y-3">
                 <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                  Dedicated Infrastructure · Automatic TLS 1.3 · Portal Password Gate
+                  Zero-Knowledge Cryptography · Automatic TLS 1.3 · Portal Password Gate
                 </p>
                 <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
-                  Isolated hosting and live domain routing
+                  Isolated hosting and verifiable domain security
                 </h2>
                 <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                  Your production deployment runs on an isolated UpCloud node (
-                  <code className="font-mono text-xs">{DEFAULT_UPCLOUD_IP}</code>) fronted by Caddy
-                  for automatic Let&apos;s Encrypt TLS issuance and strict HSTS headers. Provider
-                  keys and portal passwords remain exclusively inside server-side secrets.
+                  Every production portal runs on isolated UpCloud infrastructure fronted by Caddy
+                  for automatic Let&apos;s Encrypt TLS 1.3 issuance and strict HSTS headers. Your
+                  dedicated node IPv4 is assigned privately upon activation, and all provider keys
+                  and scrypt-hashed portal passwords stay strictly server-side.
                 </p>
+                <div className="pt-1">
+                  <button
+                    type="button"
+                    onClick={() => navigateToPage('security')}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                  >
+                    <span>Read full Cryptographic Architecture &amp; Threat Model</span>
+                    <ArrowRight className="w-3.5 h-3.5" />
+                  </button>
+                </div>
               </div>
 
               <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
                 <div className="min-w-0 text-xs text-slate-600 dark:text-slate-400 space-y-0.5">
                   <p className="font-medium text-slate-900 dark:text-white">
-                    Production Nylas OAuth Callback URI
+                    Nylas v3 OAuth Callback Pattern
                   </p>
                   <p className="font-mono text-[11px] break-all">
                     https://{PORTAL_DOMAIN}/api/v1/nylas/callback
@@ -925,14 +1121,14 @@ export function ProductWebsite({
               <thead>
                 <tr className="border-b border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-slate-900/60 text-xs font-medium text-slate-500 dark:text-slate-400">
                   <th className="py-3 px-4">Type</th>
-                  <th className="py-3 px-4">Domain</th>
-                  <th className="py-3 px-4">Target IPv4</th>
+                  <th className="py-3 px-4">Host Pattern</th>
+                  <th className="py-3 px-4">Provisioned Target</th>
                   <th className="py-3 px-4">Route Role</th>
-                  <th className="py-3 px-4">SSL / TLS</th>
+                  <th className="py-3 px-4">SSL / Verification</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-200 dark:divide-slate-800">
-                {dnsRecords.map((rec) => (
+                {managedDnsTemplate.map((rec) => (
                   <tr key={rec.fqdn} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/30">
                     <td className="py-3.5 px-4 font-mono text-xs font-semibold text-slate-800 dark:text-slate-200">
                       {rec.type}
@@ -940,19 +1136,8 @@ export function ProductWebsite({
                     <td className="py-3.5 px-4 font-mono text-xs text-slate-900 dark:text-white">
                       {rec.fqdn}
                     </td>
-                    <td className="py-3.5 px-4">
-                      <button
-                        type="button"
-                        onClick={() => void handleCopy(rec.value)}
-                        className="inline-flex items-center gap-1.5 font-mono text-xs tabular-nums text-slate-700 dark:text-slate-300 hover:text-blue-700 dark:hover:text-blue-400"
-                      >
-                        <span>{rec.value}</span>
-                        {copiedValue === rec.value ? (
-                          <Check className="w-3 h-3 text-emerald-600" />
-                        ) : (
-                          <Copy className="w-3 h-3" />
-                        )}
-                      </button>
+                    <td className="py-3.5 px-4 font-mono text-xs text-slate-600 dark:text-slate-300">
+                      {rec.target}
                     </td>
                     <td className="py-3.5 px-4 text-xs text-slate-600 dark:text-slate-300">
                       {rec.purpose}
@@ -977,8 +1162,8 @@ export function ProductWebsite({
               Common questions
             </h2>
             <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-              Technical answers on portal password protection, Nylas v3 agent accounts, and
-              dedicated domain encryption.
+              Technical answers on switching from Proton or Tuta, portal password protection, Nylas
+              v3 agent accounts, and dedicated domain encryption.
             </p>
           </div>
 
@@ -1013,25 +1198,27 @@ export function ProductWebsite({
           </div>
         </section>
 
-        {/* 08. Conversion — Service Provisioning & Custom Domain Request */}
+        {/* 08. Conversion — Self-Serve Checkout & Portal Provisioning */}
         <section
           id="start"
           className="py-16 border-t border-slate-200 dark:border-slate-800"
         >
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
             <div className="lg:col-span-5 space-y-3">
-              <p className="text-xs font-medium text-slate-500 dark:text-slate-400">
-                Dedicated Portal Provisioning
+              <p className="text-xs font-medium text-blue-700 dark:text-blue-400">
+                {stripeEnabled
+                  ? 'Self-Serve Stripe Checkout · Instant Activation'
+                  : 'Guided Portal Activation · Flat-Rate Team Plans'}
               </p>
               <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
-                Launch your encrypted mail portal
+                Launch your encrypted mail portal in minutes
               </h2>
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                Request a managed workspace on your custom domain with automatic Let&apos;s Encrypt
-                SSL, a password-protected portal gate, and Nylas v3 agent accounts—or sign directly
-                into {PORTAL_DOMAIN} now.
+                Start on Starter ($19/mo for 3 seats) or Pro Team ($49/mo for up to 25 seats + 15
+                Nylas v3 Agent Accounts) with automatic Let&apos;s Encrypt TLS 1.3 and browser-side
+                AES-256-GCM sealing—no per-seat surprise billing.
               </p>
-              <div className="pt-2">
+              <div className="pt-2 flex flex-col items-start gap-2">
                 <button
                   type="button"
                   onClick={() => handleOpenPortal('mail')}
@@ -1040,6 +1227,22 @@ export function ProductWebsite({
                   <span>Already have portal access? Open {PORTAL_DOMAIN}</span>
                   <ArrowRight className="w-4 h-4" />
                 </button>
+                <div className="flex flex-wrap gap-3 text-xs text-slate-500 dark:text-slate-400 pt-1">
+                  <button
+                    type="button"
+                    onClick={() => navigateToPage('compare-proton')}
+                    className="hover:text-blue-700 dark:hover:text-blue-400 underline underline-offset-4"
+                  >
+                    Migrating from Proton Mail?
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => navigateToPage('compare-tuta')}
+                    className="hover:text-blue-700 dark:hover:text-blue-400 underline underline-offset-4"
+                  >
+                    Migrating from Tuta?
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -1047,16 +1250,16 @@ export function ProductWebsite({
               {submittedRecord ? (
                 <div className="space-y-4">
                   <p className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                    Provisioning request recorded
+                    Workspace activation recorded
                   </p>
                   <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                     Reference <span className="font-mono text-xs">{submittedRecord.id}</span> for{' '}
                     <span className="font-mono text-xs">{submittedRecord.email}</span> (
                     {submittedRecord.plan.toUpperCase()} · {submittedRecord.billing} ·{' '}
                     {submittedRecord.seats} seats
-                    {submittedRecord.domain ? ` · ${submittedRecord.domain}` : ''}). You can enter{' '}
-                    <span className="font-mono text-xs">{PORTAL_DOMAIN}</span> immediately using
-                    your portal password.
+                    {submittedRecord.domain ? ` · ${submittedRecord.domain}` : ''}). Your onboarding
+                    checklist and DNS setup instructions are queued, and existing portal members can
+                    enter <span className="font-mono text-xs">{PORTAL_DOMAIN}</span> now.
                   </p>
                   <div className="flex flex-wrap items-center gap-3">
                     <button
@@ -1072,7 +1275,7 @@ export function ProductWebsite({
                       onClick={() => setSubmittedRecord(null)}
                       className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
                     >
-                      Submit another inquiry
+                      Configure another workspace
                     </button>
                   </div>
                 </div>
@@ -1101,7 +1304,7 @@ export function ProductWebsite({
                         required
                         value={contactEmail}
                         onChange={(e) => setContactEmail(e.target.value)}
-                        placeholder="you@company.com"
+                        placeholder="founder@company.com"
                         className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
                       />
                     </div>
@@ -1117,7 +1320,7 @@ export function ProductWebsite({
                         type="text"
                         value={contactCompany}
                         onChange={(e) => setContactCompany(e.target.value)}
-                        placeholder="Acme Security Inc."
+                        placeholder="Acme Privacy Labs"
                         className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
                       />
                     </div>
@@ -1129,7 +1332,7 @@ export function ProductWebsite({
                         htmlFor="website-custom-domain"
                         className="block text-xs font-medium text-slate-700 dark:text-slate-300"
                       >
-                        Portal Domain (Optional)
+                        Custom Domain (Optional)
                       </label>
                       <input
                         id="website-custom-domain"
@@ -1153,9 +1356,15 @@ export function ProductWebsite({
                         onChange={(e) => setSelectedPlan(e.target.value as PlanId)}
                         className="w-full px-3 py-2 text-sm rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-blue-600/30"
                       >
-                        <option value="starter">Starter ($19/mo)</option>
-                        <option value="pro">Pro Team ($49/mo)</option>
-                        <option value="enterprise">Dedicated ($149/mo)</option>
+                        <option value="starter">
+                          Starter (${billingCycle === 'annual' ? '19' : '24'}/mo · 3 seats)
+                        </option>
+                        <option value="pro">
+                          Pro Team (${billingCycle === 'annual' ? '49' : '59'}/mo · 25 seats)
+                        </option>
+                        <option value="enterprise">
+                          Dedicated (${billingCycle === 'annual' ? '149' : '179'}/mo · Unlimited)
+                        </option>
                       </select>
                     </div>
                     <div className="space-y-1">
@@ -1179,14 +1388,23 @@ export function ProductWebsite({
 
                   <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
                     <span className="text-xs text-slate-500 dark:text-slate-400">
-                      Includes dedicated password gate &amp; automatic Let&apos;s Encrypt TLS
+                      {stripeEnabled
+                        ? 'Secure Stripe Checkout · Cancel anytime · Automatic Let’s Encrypt TLS'
+                        : 'Flat-rate team billing · Dedicated password gate · Auto Let’s Encrypt TLS'}
                     </span>
                     <button
                       type="submit"
                       disabled={submitting}
-                      className="px-5 py-2.5 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 text-white whitespace-nowrap shrink-0"
+                      className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 text-white whitespace-nowrap shrink-0"
                     >
-                      {submitting ? 'Submitting...' : 'Request Portal Provisioning'}
+                      {stripeEnabled && <CreditCard className="w-3.5 h-3.5" />}
+                      <span>
+                        {submitting
+                          ? 'Processing...'
+                          : stripeEnabled
+                            ? 'Continue to Stripe Checkout'
+                            : 'Activate Portal Workspace'}
+                      </span>
                     </button>
                   </div>
                 </form>
@@ -1194,9 +1412,11 @@ export function ProductWebsite({
             </div>
           </div>
         </section>
+        </>
+        )}
       </main>
 
-      {/* Quiet Footer */}
+      {/* Quiet Footer with Full SEO Crawlable Navigation */}
       <footer className="border-t border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521]">
         <div className="max-w-6xl mx-auto px-6 py-8 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500 dark:text-slate-400">
           <div className="flex items-center gap-3 flex-wrap">
@@ -1209,7 +1429,47 @@ export function ProductWebsite({
             <span>© 2026 webmailclient.ai</span>
           </div>
 
-          <div className="flex items-center gap-4">
+          <div className="flex items-center gap-4 flex-wrap">
+            <a
+              href="/demo"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToPage('demo');
+              }}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              Live Demo
+            </a>
+            <a
+              href="/compare/proton"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToPage('compare-proton');
+              }}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              vs Proton
+            </a>
+            <a
+              href="/compare/tuta"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToPage('compare-tuta');
+              }}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              vs Tuta
+            </a>
+            <a
+              href="/security"
+              onClick={(e) => {
+                e.preventDefault();
+                navigateToPage('security');
+              }}
+              className="hover:text-slate-900 dark:hover:text-white transition-colors"
+            >
+              Security
+            </a>
             <button
               type="button"
               onClick={() => handleOpenPortal('mail')}
@@ -1217,19 +1477,6 @@ export function ProductWebsite({
             >
               Mail Portal
             </button>
-            <button
-              type="button"
-              onClick={() => handleOpenPortal('agents')}
-              className="hover:text-slate-900 dark:hover:text-white transition-colors"
-            >
-              Agent Accounts
-            </button>
-            <a
-              href="#pricing"
-              className="hover:text-slate-900 dark:hover:text-white transition-colors"
-            >
-              Pricing
-            </a>
             <button
               type="button"
               onClick={onToggleTheme}

@@ -26,7 +26,18 @@ export function resolveSiteMode(
   const path = pathname.trim().toLowerCase();
   const normalizedHash = hash.trim().toLowerCase();
 
-  if (path === '/website' || path.startsWith('/website/') || normalizedHash === '#website') {
+  if (
+    path === '/website' ||
+    path.startsWith('/website/') ||
+    path === '/compare/proton' ||
+    path === '/compare/tuta' ||
+    path.startsWith('/compare/') ||
+    path === '/security' ||
+    path === '/trust' ||
+    path === '/demo' ||
+    path === '/sandbox' ||
+    normalizedHash === '#website'
+  ) {
     return 'website';
   }
   if (path === '/portal' || path.startsWith('/portal/')) {

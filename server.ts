@@ -76,6 +76,7 @@ import {
   type ChatRolePresetId,
   type ChatSpeedMode,
 } from './src/lib/aiCatalog.ts';
+import fs from 'node:fs';
 import {
   analyzeUploadedDocument,
   askGroundedDocumentQuestion,
@@ -83,6 +84,14 @@ import {
   connectLiveTranslatorSession,
   createGeminiChatStream,
 } from './src/lib/geminiServer.ts';
+import {
+  buildStripeCheckoutFormBody,
+  normalizeCheckoutInput,
+  PLAN_CATALOG,
+  resolveStripeRuntimeConfig,
+  verifyStripeWebhookSignature,
+} from './src/lib/billing.ts';
+import { buildRobotsTxt, buildSitemapXml, injectSeoHead } from './src/lib/seo.ts';
 import { OPENAPI_SPEC } from './src/server/openapi.ts';
 import type {
   ApiKeyRecord,
@@ -109,6 +118,7 @@ import type {
 interface AuthenticatedRequest extends Request {
   requestId: string;
   authUser?: WorkspaceJwtPayload;
+  rawBody?: string;
 }
 
 const PORT = Number(process.env.PORT || 3000);
@@ -271,7 +281,14 @@ function sanitizeString(value: unknown, maxLen: number): string {
 export function createApiApp(options?: { getWsClientCount?: () => number }) {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '1mb' }));
+  app.use(
+    express.json({
+      limit: '1mb',
+      verify: (req, _res, buf) => {
+        (req as AuthenticatedRequest).rawBody = buf.toString('utf8');
+      },
+    })
+  );
 
   // Attach correlation request ID to every HTTP request
   app.use((req: Request, res: Response, next: NextFunction) => {
@@ -280,6 +297,16 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     res.setHeader('X-Request-Id', authReq.requestId);
     res.setHeader('X-Content-Type-Options', 'nosniff');
     next();
+  });
+
+  // Search engine crawler directives (host-aware: allow webmailclient.ai, disallow private portal)
+  app.get('/robots.txt', (req: Request, res: Response) => {
+    const host = (req.headers['x-forwarded-host'] as string) || req.hostname || 'webmailclient.ai';
+    res.type('text/plain; charset=utf-8').send(buildRobotsTxt(host));
+  });
+
+  app.get('/sitemap.xml', (_req: Request, res: Response) => {
+    res.type('application/xml; charset=utf-8').send(buildSitemapXml());
   });
 
   // Public health probe (for Docker / Kubernetes / Cloud Run / Vercel liveness & readiness)
@@ -556,6 +583,160 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       });
 
       res.status(201).json({ data: inquiry });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Self-serve Stripe Billing Config, Checkout Session, and Verified Webhook
+  app.get('/api/v1/billing/config', (_req: Request, res: Response) => {
+    const stripeConfig = resolveStripeRuntimeConfig(process.env);
+    res.json({
+      data: {
+        stripeEnabled: stripeConfig.configured,
+        plans: PLAN_CATALOG,
+      },
+    });
+  });
+
+  app.post('/api/v1/billing/checkout-session', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const normalized = normalizeCheckoutInput((req.body ?? {}) as Record<string, unknown>);
+      if (normalized.fieldErrors || !normalized.value) {
+        throw new ValidationError('Checkout validation failed.', normalized.fieldErrors);
+      }
+
+      const input = normalized.value;
+      const stripeConfig = resolveStripeRuntimeConfig(process.env);
+
+      // Always record the provisioning lead cleanly so no buyer intent is lost
+      const inquiry: ServiceInquiryRecord = {
+        id: `chk-${Date.now()}`,
+        email: input.email,
+        company: input.company,
+        domain: input.domain,
+        plan: input.plan,
+        billing: input.billing,
+        seats: input.seats,
+        createdAt: new Date().toISOString(),
+      };
+      store.serviceInquiries.unshift(inquiry);
+      if (store.serviceInquiries.length > 200) store.serviceInquiries.pop();
+
+      if (!stripeConfig.configured) {
+        recordAudit({
+          actorEmail: input.email,
+          action: 'BILLING_CHECKOUT_FALLBACK_INQUIRY',
+          resource: `/api/v1/billing/checkout-session/${inquiry.id}`,
+          method: 'POST',
+          status: 'success',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+        res.status(201).json({
+          data: {
+            mode: 'inquiry',
+            inquiry,
+            message:
+              'Instant provisioning recorded. Set STRIPE_SECRET_KEY on the server to redirect directly to Stripe Checkout.',
+          },
+        });
+        return;
+      }
+
+      const proto =
+        (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+      const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'webmailclient.ai';
+      const baseUrl = (process.env.APP_URL || '').trim() || `${proto}://${host}`;
+
+      const formBody = buildStripeCheckoutFormBody(input, stripeConfig, baseUrl);
+      const stripeRes = await fetch('https://api.stripe.com/v1/checkout/sessions', {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${stripeConfig.secretKey}`,
+          'Content-Type': 'application/x-www-form-urlencoded',
+        },
+        body: formBody.toString(),
+      });
+
+      const stripeJson = (await stripeRes.json().catch(() => ({}))) as {
+        id?: string;
+        url?: string;
+        error?: { message?: string };
+      };
+
+      if (!stripeRes.ok || !stripeJson.url) {
+        throw new ApiError({
+          status: 502,
+          code: 'STRIPE_CHECKOUT_ERROR',
+          title: 'Stripe Checkout Unavailable',
+          detail: stripeJson.error?.message || 'Could not initialize Stripe Checkout session.',
+        });
+      }
+
+      recordAudit({
+        actorEmail: input.email,
+        action: 'STRIPE_CHECKOUT_SESSION_CREATED',
+        resource: `/api/v1/billing/checkout-session/${stripeJson.id || inquiry.id}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({
+        data: {
+          mode: 'stripe',
+          sessionId: stripeJson.id,
+          checkoutUrl: stripeJson.url,
+          inquiry,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/billing/webhook', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const stripeConfig = resolveStripeRuntimeConfig(process.env);
+      const sigHeader = String(req.headers['stripe-signature'] || '');
+
+      if (stripeConfig.webhookSecret) {
+        const valid = verifyStripeWebhookSignature(
+          authReq.rawBody || '',
+          sigHeader,
+          stripeConfig.webhookSecret
+        );
+        if (!valid) {
+          throw new ApiError({
+            status: 400,
+            code: 'INVALID_STRIPE_SIGNATURE',
+            title: 'Invalid Stripe Webhook Signature',
+            detail: 'Stripe webhook signature verification failed.',
+          });
+        }
+      }
+
+      const eventType = sanitizeString(req.body?.type, 80) || 'unknown';
+      const customerEmail =
+        sanitizeString(req.body?.data?.object?.customer_details?.email, 254) ||
+        sanitizeString(req.body?.data?.object?.customer_email, 254) ||
+        'stripe-webhook';
+
+      recordAudit({
+        actorEmail: customerEmail,
+        action: `STRIPE_WEBHOOK_${eventType.toUpperCase().replace(/[^A-Z0-9_]/g, '_')}`,
+        resource: '/api/v1/billing/webhook',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({ received: true, eventType });
     } catch (err) {
       next(err);
     }
@@ -3210,9 +3391,18 @@ async function startServer() {
     app.use(vite.middlewares);
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
-    app.use(express.static(distPath));
-    app.get('*', (_req, res) => {
-      res.sendFile(path.join(distPath, 'index.html'));
+    const indexHtmlPath = path.join(distPath, 'index.html');
+    const cachedIndexHtml = fs.existsSync(indexHtmlPath)
+      ? fs.readFileSync(indexHtmlPath, 'utf8')
+      : '';
+    app.use(express.static(distPath, { index: false }));
+    app.get('*', (req, res) => {
+      if (!cachedIndexHtml) {
+        res.sendFile(indexHtmlPath);
+        return;
+      }
+      const host = (req.headers['x-forwarded-host'] as string) || req.hostname || 'webmailclient.ai';
+      res.type('text/html; charset=utf-8').send(injectSeoHead(cachedIndexHtml, req.path, host));
     });
   }
 
