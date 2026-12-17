@@ -22,6 +22,12 @@ test('resolveStripeRuntimeConfig detects valid secret/restricted keys and ignore
     resolveStripeRuntimeConfig({ STRIPE_SECRET_KEY: 'rk_live_1234567890' }).configured,
     true
   );
+  const demoOverride = resolveStripeRuntimeConfig({
+    STRIPE_SECRET_KEY: 'sk_live_1234567890',
+    STRIPE_DEMO_MODE: 'true',
+  });
+  assert.equal(demoOverride.demoMode, true);
+  assert.equal(demoOverride.configured, false);
 });
 
 test('normalizeCheckoutInput validates email and custom domain and clamps seats', () => {

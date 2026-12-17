@@ -48,6 +48,15 @@ export interface UpCloudCloudInitOptions {
   jwtSecret?: string;
   portalAccessPassword?: string;
   geminiApiKey?: string;
+  nowPaymentsApiKey?: string;
+  nowPaymentsIpnSecret?: string;
+  nowPaymentsSandbox?: string;
+  cryptoWalletXmr?: string;
+  cryptoWalletBtc?: string;
+  cryptoWalletUsdcSol?: string;
+  cryptoWalletUsdcBase?: string;
+  cryptoWalletEth?: string;
+  stripeDemoMode?: string;
   stripeSecretKey?: string;
   stripeWebhookSecret?: string;
   stripePriceStarterMonthly?: string;
@@ -220,6 +229,15 @@ export function buildUpCloudCloudInit(options: UpCloudCloudInitOptions): string 
     `JWT_SECRET=${sanitizeEnvValue(options.jwtSecret)}`,
     `PORTAL_ACCESS_PASSWORD=${sanitizeEnvValue(options.portalAccessPassword)}`,
     `GEMINI_API_KEY=${sanitizeEnvValue(options.geminiApiKey)}`,
+    `NOWPAYMENTS_API_KEY=${sanitizeEnvValue(options.nowPaymentsApiKey)}`,
+    `NOWPAYMENTS_IPN_SECRET=${sanitizeEnvValue(options.nowPaymentsIpnSecret)}`,
+    `NOWPAYMENTS_SANDBOX=${sanitizeEnvValue(options.nowPaymentsSandbox) || 'false'}`,
+    `CRYPTO_WALLET_XMR=${sanitizeEnvValue(options.cryptoWalletXmr)}`,
+    `CRYPTO_WALLET_BTC=${sanitizeEnvValue(options.cryptoWalletBtc)}`,
+    `CRYPTO_WALLET_USDC_SOL=${sanitizeEnvValue(options.cryptoWalletUsdcSol)}`,
+    `CRYPTO_WALLET_USDC_BASE=${sanitizeEnvValue(options.cryptoWalletUsdcBase)}`,
+    `CRYPTO_WALLET_ETH=${sanitizeEnvValue(options.cryptoWalletEth)}`,
+    `STRIPE_DEMO_MODE=${sanitizeEnvValue(options.stripeDemoMode) || 'true'}`,
     `STRIPE_SECRET_KEY=${sanitizeEnvValue(options.stripeSecretKey)}`,
     `STRIPE_WEBHOOK_SECRET=${sanitizeEnvValue(options.stripeWebhookSecret)}`,
     `STRIPE_PRICE_STARTER_MONTHLY=${sanitizeEnvValue(options.stripePriceStarterMonthly)}`,

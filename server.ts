@@ -91,6 +91,20 @@ import {
   resolveStripeRuntimeConfig,
   verifyStripeWebhookSignature,
 } from './src/lib/billing.ts';
+import {
+  buildNowPaymentsInvoicePayload,
+  buildWalletPaymentUri,
+  calculatePlanAmountUsd,
+  CRYPTO_CURRENCY_OPTIONS,
+  fetchBestEffortSpotRateUsd,
+  mapNowPaymentsStatus,
+  normalizeCryptoCurrency,
+  normalizeCryptoRail,
+  resolveCryptoBillingConfig,
+  validateCryptoTxHash,
+  verifyNowPaymentsIpnSignature,
+  type CryptoOrderRecord,
+} from './src/lib/cryptoBilling.ts';
 import { buildRobotsTxt, buildSitemapXml, injectSeoHead } from './src/lib/seo.ts';
 import { OPENAPI_SPEC } from './src/server/openapi.ts';
 import type {
@@ -155,6 +169,7 @@ const store = {
   claimedPortalPasswordHash:
     'scrypt$37b8f30a0cbb230ce00a6c859460161d$90504dfef75a1b3be8e993c6404543b5ab5825fd127e8975f129b5aa9401c1f7d4ab9af97bab16f5de70394e2c8abb376b51a2d5c97b33a2dce78ec936357bd9' as string,
   serviceInquiries: [] as ServiceInquiryRecord[],
+  cryptoOrders: [] as CryptoOrderRecord[],
 };
 
 function getPortalPasswordConfig() {
@@ -588,15 +603,397 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     }
   });
 
-  // Self-serve Stripe Billing Config, Checkout Session, and Verified Webhook
+  // Self-serve Crypto (NOWPayments + Direct Wallet) & Stripe Billing Config
   app.get('/api/v1/billing/config', (_req: Request, res: Response) => {
     const stripeConfig = resolveStripeRuntimeConfig(process.env);
+    const cryptoConfig = resolveCryptoBillingConfig(process.env);
     res.json({
       data: {
+        primaryMethod: 'crypto',
         stripeEnabled: stripeConfig.configured,
+        stripeDemoMode: stripeConfig.demoMode,
+        crypto: {
+          enabled: cryptoConfig.anyCryptoEnabled,
+          primaryMode: cryptoConfig.primaryMode,
+          nowPaymentsEnabled: cryptoConfig.nowPaymentsConfigured,
+          nowPaymentsSandbox: cryptoConfig.nowPaymentsSandbox,
+          directWalletEnabled: cryptoConfig.directWalletConfigured,
+          defaultCurrency: 'xmr',
+          supportedCurrencies: CRYPTO_CURRENCY_OPTIONS,
+          directWallets: cryptoConfig.directWallets,
+        },
         plans: PLAN_CATALOG,
       },
     });
+  });
+
+  app.post('/api/v1/billing/crypto/checkout', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const normalized = normalizeCheckoutInput(body);
+      if (normalized.fieldErrors || !normalized.value) {
+        throw new ValidationError('Crypto checkout validation failed.', normalized.fieldErrors);
+      }
+
+      const baseInput = normalized.value;
+      const currency = normalizeCryptoCurrency(body.currency);
+      const rail = normalizeCryptoRail(body.rail);
+      const cryptoConfig = resolveCryptoBillingConfig(process.env);
+      const amountUsd = calculatePlanAmountUsd(baseInput.plan, baseInput.billing);
+      const nowIso = new Date().toISOString();
+
+      const inquiry: ServiceInquiryRecord = {
+        id: `chk-${Date.now()}`,
+        email: baseInput.email,
+        company: baseInput.company,
+        domain: baseInput.domain,
+        plan: baseInput.plan,
+        billing: baseInput.billing,
+        seats: baseInput.seats,
+        createdAt: nowIso,
+      };
+      store.serviceInquiries.unshift(inquiry);
+      if (store.serviceInquiries.length > 200) store.serviceInquiries.pop();
+
+      const orderId = `wmc_${currency}_${Date.now()}_${crypto.randomBytes(3).toString('hex')}`;
+      const proto =
+        (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+      const host = (req.headers['x-forwarded-host'] as string) || req.get('host') || 'webmailclient.ai';
+      const baseUrl = (process.env.APP_URL || '').trim() || `${proto}://${host}`;
+
+      const directWallet =
+        cryptoConfig.directWallets.find((w) => w.code === currency) ||
+        cryptoConfig.directWallets.find((w) => w.code === 'xmr') ||
+        cryptoConfig.directWallets[0];
+
+      // 1. Primary Rail: NOWPayments Hosted Invoice (300+ coins, Monero XMR default)
+      let nowPaymentsError: string | null = null;
+      if (cryptoConfig.nowPaymentsConfigured && rail !== 'direct') {
+        const invoicePayload = buildNowPaymentsInvoicePayload(
+          { ...baseInput, currency, rail },
+          orderId,
+          baseUrl
+        );
+        try {
+          const npRes = await fetch(`${cryptoConfig.nowPaymentsBaseUrl}/invoice`, {
+            method: 'POST',
+            headers: {
+              'x-api-key': cryptoConfig.nowPaymentsApiKey,
+              'Content-Type': 'application/json',
+              Accept: 'application/json',
+            },
+            body: JSON.stringify(invoicePayload),
+          });
+          const npJson = (await npRes.json().catch(() => ({}))) as {
+            id?: string | number;
+            invoice_url?: string;
+            message?: string;
+          };
+
+          if (npRes.ok && npJson.invoice_url) {
+            const order: CryptoOrderRecord = {
+              orderId,
+              inquiryId: inquiry.id,
+              email: baseInput.email,
+              company: baseInput.company,
+              domain: baseInput.domain,
+              plan: baseInput.plan,
+              billing: baseInput.billing,
+              seats: baseInput.seats,
+              amountUsd,
+              currency,
+              rail: 'nowpayments',
+              status: 'pending_payment',
+              nowPaymentsInvoiceId: npJson.id !== undefined ? String(npJson.id) : undefined,
+              checkoutUrl: npJson.invoice_url,
+              createdAt: nowIso,
+              updatedAt: nowIso,
+            };
+            store.cryptoOrders.unshift(order);
+            if (store.cryptoOrders.length > 500) store.cryptoOrders.pop();
+
+            recordAudit({
+              actorEmail: baseInput.email,
+              action: 'CRYPTO_NOWPAYMENTS_INVOICE_CREATED',
+              resource: `/api/v1/billing/crypto/orders/${orderId}`,
+              method: 'POST',
+              status: 'success',
+              ip: req.ip,
+              requestId: authReq.requestId,
+            });
+
+            res.status(201).json({
+              data: {
+                mode: 'nowpayments',
+                checkoutUrl: npJson.invoice_url,
+                order,
+                inquiry,
+              },
+            });
+            return;
+          }
+
+          nowPaymentsError =
+            npJson.message || `NOWPayments API returned HTTP ${npRes.status}.`;
+        } catch (fetchErr) {
+          nowPaymentsError =
+            fetchErr instanceof Error ? fetchErr.message : 'NOWPayments network error.';
+        }
+
+        // If no direct wallet fallback exists, surface the gateway error cleanly
+        if (!directWallet) {
+          throw new ApiError({
+            status: 502,
+            code: 'NOWPAYMENTS_INVOICE_ERROR',
+            title: 'Crypto Invoice Unavailable',
+            detail: nowPaymentsError || 'Could not initialize NOWPayments crypto invoice.',
+          });
+        }
+      }
+
+      // 2. Fallback or Explicit Rail: Direct Non-Custodial Wallet (XMR / BTC / USDC / ETH)
+      if (directWallet) {
+        const spotRateUsd = await fetchBestEffortSpotRateUsd(directWallet.code);
+        const decimals = directWallet.code === 'usdcsol' || directWallet.code === 'usdcbase' ? 2 : 6;
+        const estimatedCryptoAmount = spotRateUsd
+          ? (amountUsd / spotRateUsd).toFixed(decimals)
+          : undefined;
+        const paymentUri = buildWalletPaymentUri(directWallet, orderId, estimatedCryptoAmount);
+
+        const order: CryptoOrderRecord = {
+          orderId,
+          inquiryId: inquiry.id,
+          email: baseInput.email,
+          company: baseInput.company,
+          domain: baseInput.domain,
+          plan: baseInput.plan,
+          billing: baseInput.billing,
+          seats: baseInput.seats,
+          amountUsd,
+          currency: directWallet.code,
+          rail: 'direct-wallet',
+          status: 'awaiting_transfer',
+          walletAddress: directWallet.address,
+          walletNetwork: directWallet.network,
+          paymentUri,
+          estimatedCryptoAmount,
+          spotRateUsd: spotRateUsd ?? undefined,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        };
+        store.cryptoOrders.unshift(order);
+        if (store.cryptoOrders.length > 500) store.cryptoOrders.pop();
+
+        recordAudit({
+          actorEmail: baseInput.email,
+          action: 'CRYPTO_DIRECT_ORDER_CREATED',
+          resource: `/api/v1/billing/crypto/orders/${orderId}`,
+          method: 'POST',
+          status: 'success',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+
+        res.status(201).json({
+          data: {
+            mode: 'direct-wallet',
+            order,
+            wallet: directWallet,
+            paymentUri,
+            estimatedCryptoAmount,
+            spotRateUsd,
+            fallbackReason: nowPaymentsError || undefined,
+            inquiry,
+          },
+        });
+        return;
+      }
+
+      // 3. Unconfigured Safety Fallback: Queue crypto order intent cleanly so zero buyers are lost
+      const queuedOrder: CryptoOrderRecord = {
+        orderId,
+        inquiryId: inquiry.id,
+        email: baseInput.email,
+        company: baseInput.company,
+        domain: baseInput.domain,
+        plan: baseInput.plan,
+        billing: baseInput.billing,
+        seats: baseInput.seats,
+        amountUsd,
+        currency,
+        rail: 'crypto-request',
+        status: 'awaiting_invoice',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+      };
+      store.cryptoOrders.unshift(queuedOrder);
+      if (store.cryptoOrders.length > 500) store.cryptoOrders.pop();
+
+      recordAudit({
+        actorEmail: baseInput.email,
+        action: 'CRYPTO_ORDER_QUEUED',
+        resource: `/api/v1/billing/crypto/orders/${orderId}`,
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({
+        data: {
+          mode: 'crypto-request',
+          order: queuedOrder,
+          inquiry,
+          message:
+            'Crypto payment order recorded. Configure NOWPAYMENTS_API_KEY or CRYPTO_WALLET_XMR on the server for instant hosted checkout or direct wallet settlement.',
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post(
+    '/api/v1/billing/crypto/orders/:orderId/submit-tx',
+    (req: Request, res: Response, next: NextFunction) => {
+      try {
+        const authReq = req as AuthenticatedRequest;
+        const orderId = sanitizeString(req.params.orderId, 96);
+        const txHash = sanitizeString(req.body?.txHash, 140);
+        const order = store.cryptoOrders.find((o) => o.orderId === orderId);
+        if (!order) {
+          throw new NotFoundError('Crypto payment order not found.');
+        }
+        if (!validateCryptoTxHash(order.currency, txHash)) {
+          throw new ValidationError('Invalid on-chain transaction hash.', {
+            txHash:
+              order.currency === 'xmr' || order.currency === 'btc'
+                ? 'Enter a valid 64-character hexadecimal transaction ID.'
+                : 'Enter a valid on-chain transaction hash.',
+          });
+        }
+
+        order.txHash = txHash;
+        order.status = 'tx_submitted';
+        order.updatedAt = new Date().toISOString();
+
+        recordAudit({
+          actorEmail: order.email,
+          action: 'CRYPTO_DIRECT_TX_SUBMITTED',
+          resource: `/api/v1/billing/crypto/orders/${order.orderId}`,
+          method: 'POST',
+          status: 'success',
+          ip: req.ip,
+          requestId: authReq.requestId,
+        });
+
+        res.json({
+          data: {
+            orderId: order.orderId,
+            status: order.status,
+            currency: order.currency,
+            amountUsd: order.amountUsd,
+            txHash: order.txHash,
+            updatedAt: order.updatedAt,
+          },
+        });
+      } catch (err) {
+        next(err);
+      }
+    }
+  );
+
+  app.get('/api/v1/billing/crypto/orders/:orderId', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const orderId = sanitizeString(req.params.orderId, 96);
+      const order = store.cryptoOrders.find((o) => o.orderId === orderId);
+      if (!order) {
+        throw new NotFoundError('Crypto payment order not found.');
+      }
+      res.json({
+        data: {
+          orderId: order.orderId,
+          plan: order.plan,
+          billing: order.billing,
+          seats: order.seats,
+          amountUsd: order.amountUsd,
+          currency: order.currency,
+          rail: order.rail,
+          status: order.status,
+          walletAddress: order.walletAddress,
+          walletNetwork: order.walletNetwork,
+          paymentUri: order.paymentUri,
+          estimatedCryptoAmount: order.estimatedCryptoAmount,
+          txHash: order.txHash,
+          paidAt: order.paidAt,
+          createdAt: order.createdAt,
+          updatedAt: order.updatedAt,
+        },
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  app.post('/api/v1/billing/crypto/webhook', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      const cryptoConfig = resolveCryptoBillingConfig(process.env);
+      const sigHeader = String(req.headers['x-nowpayments-sig'] || '');
+      const payload = (req.body && typeof req.body === 'object' ? req.body : {}) as Record<
+        string,
+        unknown
+      >;
+
+      if (cryptoConfig.nowPaymentsIpnSecret) {
+        const valid = verifyNowPaymentsIpnSignature(
+          payload,
+          sigHeader,
+          cryptoConfig.nowPaymentsIpnSecret
+        );
+        if (!valid) {
+          throw new ApiError({
+            status: 400,
+            code: 'INVALID_NOWPAYMENTS_SIGNATURE',
+            title: 'Invalid NOWPayments IPN Signature',
+            detail: 'NOWPayments x-nowpayments-sig HMAC-SHA512 verification failed.',
+          });
+        }
+      }
+
+      const orderId = sanitizeString(payload.order_id, 96);
+      const paymentId = payload.payment_id !== undefined ? sanitizeString(String(payload.payment_id), 96) : '';
+      const mappedStatus = mapNowPaymentsStatus(payload.payment_status);
+      const order = orderId ? store.cryptoOrders.find((o) => o.orderId === orderId) : undefined;
+
+      if (order) {
+        order.status = mappedStatus;
+        if (paymentId) order.nowPaymentsPaymentId = paymentId;
+        if (mappedStatus === 'finished' && !order.paidAt) {
+          order.paidAt = new Date().toISOString();
+        }
+        order.updatedAt = new Date().toISOString();
+      }
+
+      recordAudit({
+        actorEmail: order?.email || 'nowpayments-ipn',
+        action: `CRYPTO_NOWPAYMENTS_IPN_${mappedStatus.toUpperCase()}`,
+        resource: orderId ? `/api/v1/billing/crypto/orders/${orderId}` : '/api/v1/billing/crypto/webhook',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.json({
+        received: true,
+        orderId: orderId || null,
+        paymentStatus: mappedStatus,
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.post('/api/v1/billing/checkout-session', async (req: Request, res: Response, next: NextFunction) => {
@@ -624,11 +1021,12 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       store.serviceInquiries.unshift(inquiry);
       if (store.serviceInquiries.length > 200) store.serviceInquiries.pop();
 
-      if (!stripeConfig.configured) {
+      if (stripeConfig.demoMode || !stripeConfig.configured) {
+        const demoSessionId = `cs_demo_${crypto.randomBytes(6).toString('hex')}`;
         recordAudit({
           actorEmail: input.email,
-          action: 'BILLING_CHECKOUT_FALLBACK_INQUIRY',
-          resource: `/api/v1/billing/checkout-session/${inquiry.id}`,
+          action: 'STRIPE_DEMO_CHECKOUT_PREVIEW',
+          resource: `/api/v1/billing/checkout-session/${demoSessionId}`,
           method: 'POST',
           status: 'success',
           ip: req.ip,
@@ -636,10 +1034,11 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         });
         res.status(201).json({
           data: {
-            mode: 'inquiry',
+            mode: 'stripe-demo',
+            demoSessionId,
             inquiry,
             message:
-              'Instant provisioning recorded. Set STRIPE_SECRET_KEY on the server to redirect directly to Stripe Checkout.',
+              'Stripe card checkout is currently in Demo Preview mode (no card charged). Switch to Pay with Crypto (Monero XMR & 300+ coins) for instant live activation.',
           },
         });
         return;

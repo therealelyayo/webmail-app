@@ -3,12 +3,15 @@ import {
   ArrowRight,
   Check,
   ChevronDown,
+  Coins,
   Copy,
   CreditCard,
+  ExternalLink,
   Lock,
   Moon,
   ShieldCheck,
   Sun,
+  Wallet,
 } from 'lucide-react';
 import heroArtwork from '../assets/images/hero_webmailclient_architecture_1796380975177.jpg';
 import workspaceArtwork from '../assets/images/service_encrypted_workspace_1796386096970.jpg';
@@ -229,11 +232,44 @@ export function ProductWebsite({
     typeof window !== 'undefined' ? resolveWebsitePage(window.location.pathname) : 'home'
   );
   const [stripeEnabled, setStripeEnabled] = useState<boolean>(false);
-  const [checkoutBanner, setCheckoutBanner] = useState<'success' | 'canceled' | null>(() => {
+  const [stripeDemoMode, setStripeDemoMode] = useState<boolean>(true);
+  const [cryptoConfig, setCryptoConfig] = useState<{
+    enabled: boolean;
+    primaryMode: 'nowpayments' | 'direct-wallet' | 'unconfigured';
+    nowPaymentsEnabled: boolean;
+    nowPaymentsSandbox: boolean;
+    directWalletEnabled: boolean;
+    directWallets: Array<{
+      code: string;
+      symbol: string;
+      name: string;
+      network: string;
+      address: string;
+    }>;
+  }>({
+    enabled: false,
+    primaryMode: 'unconfigured',
+    nowPaymentsEnabled: false,
+    nowPaymentsSandbox: false,
+    directWalletEnabled: false,
+    directWallets: [],
+  });
+  const [paymentMethod, setPaymentMethod] = useState<'crypto' | 'stripe'>('crypto');
+  const [cryptoCurrency, setCryptoCurrency] = useState<
+    'xmr' | 'any' | 'btc' | 'usdcsol' | 'usdcbase' | 'eth'
+  >('xmr');
+  const [cryptoRail, setCryptoRail] = useState<'auto' | 'nowpayments' | 'direct'>('auto');
+  const [checkoutBanner, setCheckoutBanner] = useState<
+    'success' | 'crypto-success' | 'canceled' | null
+  >(() => {
     if (typeof window === 'undefined') return null;
     const status = new URLSearchParams(window.location.search).get('checkout');
-    if (status === 'success' || status === 'canceled') return status;
+    if (status === 'success' || status === 'crypto-success' || status === 'canceled') return status;
     return null;
+  });
+  const [returnedOrderId] = useState<string | null>(() => {
+    if (typeof window === 'undefined') return null;
+    return new URLSearchParams(window.location.search).get('order_id');
   });
 
   const [heroLoaded, setHeroLoaded] = useState(true);
@@ -258,7 +294,34 @@ export function ProductWebsite({
     plan: string;
     billing: string;
     seats: number;
+    demoSessionId?: string;
+    message?: string;
   } | null>(null);
+  const [cryptoCheckoutResult, setCryptoCheckoutResult] = useState<{
+    mode: 'nowpayments' | 'direct-wallet' | 'crypto-request';
+    checkoutUrl?: string;
+    message?: string;
+    fallbackReason?: string;
+    order: {
+      orderId: string;
+      email: string;
+      plan: string;
+      billing: string;
+      seats: number;
+      amountUsd: number;
+      currency: string;
+      status: string;
+      walletAddress?: string;
+      walletNetwork?: string;
+      paymentUri?: string;
+      estimatedCryptoAmount?: string;
+      spotRateUsd?: number;
+      txHash?: string;
+    };
+  } | null>(null);
+  const [txHashInput, setTxHashInput] = useState('');
+  const [txSubmitting, setTxSubmitting] = useState(false);
+  const [txError, setTxError] = useState<string | null>(null);
 
   const managedDnsTemplate = [
     {
@@ -288,16 +351,67 @@ export function ProductWebsite({
     typeof window !== 'undefined' && isProductionWebsiteHost(window.location.hostname);
   const currentFeature =
     FEATURE_MODULES.find((m) => m.id === activeTab) ?? FEATURE_MODULES[0];
+  const selectedTierSpec =
+    PRICING_TIERS.find((t) => t.id === selectedPlan) ?? PRICING_TIERS[1];
+  const currentOrderTotalUsd =
+    billingCycle === 'annual' ? selectedTierSpec.annualPrice * 12 : selectedTierSpec.monthlyPrice;
+
+  const CRYPTO_CHOICES: Array<{
+    code: 'xmr' | 'any' | 'btc' | 'usdcsol' | 'usdcbase' | 'eth';
+    label: string;
+    sublabel: string;
+    featured?: boolean;
+  }> = [
+    { code: 'xmr', label: 'Monero (XMR)', sublabel: 'Privacy Default', featured: true },
+    { code: 'any', label: '300+ Coins', sublabel: 'NOWPayments' },
+    { code: 'btc', label: 'BTC', sublabel: 'Bitcoin' },
+    { code: 'usdcsol', label: 'USDC (Sol)', sublabel: 'Solana SPL' },
+    { code: 'usdcbase', label: 'USDC (Base)', sublabel: 'Base L2' },
+    { code: 'eth', label: 'ETH', sublabel: 'Ethereum' },
+  ];
 
   useEffect(() => {
     let active = true;
     fetch('/api/v1/billing/config')
       .then((res) => (res.ok ? res.json() : null))
-      .then((json: { data?: { stripeEnabled?: boolean } } | null) => {
-        if (active && json?.data?.stripeEnabled) {
-          setStripeEnabled(true);
+      .then(
+        (
+          json: {
+            data?: {
+              stripeEnabled?: boolean;
+              stripeDemoMode?: boolean;
+              crypto?: {
+                enabled?: boolean;
+                primaryMode?: 'nowpayments' | 'direct-wallet' | 'unconfigured';
+                nowPaymentsEnabled?: boolean;
+                nowPaymentsSandbox?: boolean;
+                directWalletEnabled?: boolean;
+                directWallets?: Array<{
+                  code: string;
+                  symbol: string;
+                  name: string;
+                  network: string;
+                  address: string;
+                }>;
+              };
+            };
+          } | null
+        ) => {
+          if (!active || !json?.data) return;
+          setStripeEnabled(Boolean(json.data.stripeEnabled));
+          setStripeDemoMode(json.data.stripeDemoMode !== false);
+          if (json.data.crypto) {
+            setCryptoConfig({
+              enabled: Boolean(json.data.crypto.enabled),
+              primaryMode: json.data.crypto.primaryMode || 'unconfigured',
+              nowPaymentsEnabled: Boolean(json.data.crypto.nowPaymentsEnabled),
+              nowPaymentsSandbox: Boolean(json.data.crypto.nowPaymentsSandbox),
+              directWalletEnabled: Boolean(json.data.crypto.directWalletEnabled),
+              directWallets: json.data.crypto.directWallets || [],
+            });
+          }
         }
-      })
+      )
       .catch(() => undefined);
     return () => {
       active = false;
@@ -393,8 +507,61 @@ export function ProductWebsite({
       return;
     }
     setFormError(null);
+    setTxError(null);
     setSubmitting(true);
     try {
+      if (paymentMethod === 'crypto') {
+        const res = await fetch('/api/v1/billing/crypto/checkout', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            email,
+            company: contactCompany.trim() || undefined,
+            domain: domain || undefined,
+            plan: selectedPlan,
+            billing: billingCycle,
+            seats: Number(contactSeats) || 5,
+            currency: cryptoCurrency,
+            rail: cryptoRail,
+          }),
+        });
+        const json = (await res.json().catch(() => ({}))) as {
+          data?: {
+            mode: 'nowpayments' | 'direct-wallet' | 'crypto-request';
+            checkoutUrl?: string;
+            message?: string;
+            fallbackReason?: string;
+            order: {
+              orderId: string;
+              email: string;
+              plan: string;
+              billing: string;
+              seats: number;
+              amountUsd: number;
+              currency: string;
+              status: string;
+              walletAddress?: string;
+              walletNetwork?: string;
+              paymentUri?: string;
+              estimatedCryptoAmount?: string;
+              spotRateUsd?: number;
+              txHash?: string;
+            };
+          };
+          detail?: string;
+        };
+        if (!res.ok || !json.data) {
+          setFormError(json.detail || 'Could not initialize crypto checkout.');
+          return;
+        }
+        setCryptoCheckoutResult(json.data);
+        setSubmittedRecord(null);
+        if (json.data.mode === 'nowpayments' && json.data.checkoutUrl) {
+          window.location.assign(json.data.checkoutUrl);
+        }
+        return;
+      }
+
       const res = await fetch('/api/v1/billing/checkout-session', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
@@ -409,8 +576,10 @@ export function ProductWebsite({
       });
       const json = (await res.json().catch(() => ({}))) as {
         data?: {
-          mode?: 'stripe' | 'inquiry';
+          mode?: 'stripe' | 'stripe-demo' | 'inquiry';
+          demoSessionId?: string;
           checkoutUrl?: string;
+          message?: string;
           inquiry?: {
             id: string;
             email: string;
@@ -431,12 +600,65 @@ export function ProductWebsite({
         return;
       }
       if (json.data.inquiry) {
-        setSubmittedRecord(json.data.inquiry);
+        setCryptoCheckoutResult(null);
+        setSubmittedRecord({
+          ...json.data.inquiry,
+          demoSessionId: json.data.demoSessionId,
+          message: json.data.message,
+        });
       }
     } catch {
       setFormError('Network error while submitting your request. Please try again.');
     } finally {
       setSubmitting(false);
+    }
+  };
+
+  const handleSubmitCryptoTxHash = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!cryptoCheckoutResult) return;
+    const txHash = txHashInput.trim();
+    if (!txHash) {
+      setTxError('Paste your on-chain transaction hash to submit for verification.');
+      return;
+    }
+    setTxError(null);
+    setTxSubmitting(true);
+    try {
+      const res = await fetch(
+        `/api/v1/billing/crypto/orders/${encodeURIComponent(cryptoCheckoutResult.order.orderId)}/submit-tx`,
+        {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ txHash }),
+        }
+      );
+      const json = (await res.json().catch(() => ({}))) as {
+        data?: { status: string; txHash: string };
+        detail?: string;
+        errors?: { txHash?: string };
+      };
+      if (!res.ok || !json.data) {
+        setTxError(json.errors?.txHash || json.detail || 'Could not verify transaction hash format.');
+        return;
+      }
+      setCryptoCheckoutResult((prev) =>
+        prev
+          ? {
+              ...prev,
+              order: {
+                ...prev.order,
+                status: json.data!.status,
+                txHash: json.data!.txHash,
+              },
+            }
+          : prev
+      );
+      setTxHashInput('');
+    } catch {
+      setTxError('Network error submitting transaction hash.');
+    } finally {
+      setTxSubmitting(false);
     }
   };
 
@@ -522,14 +744,16 @@ export function ProductWebsite({
       </header>
 
       <main id="top" className="max-w-6xl mx-auto px-6">
-        {checkoutBanner === 'success' && (
+        {(checkoutBanner === 'success' || checkoutBanner === 'crypto-success') && (
           <div
             role="status"
             className="mt-6 p-4 rounded-xl border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 flex flex-wrap items-center justify-between gap-3 text-xs text-emerald-900 dark:text-emerald-200"
           >
             <span className="inline-flex items-center gap-2 font-medium">
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-              Payment confirmed! Your encrypted workspace provisioning is active—check your email or sign in at {PORTAL_DOMAIN}.
+              {checkoutBanner === 'crypto-success'
+                ? `Crypto payment received${returnedOrderId ? ` (Order ${returnedOrderId})` : ''}! Your encrypted workspace activates automatically once NOWPayments confirms settlement—sign in at ${PORTAL_DOMAIN}.`
+                : `Payment confirmed! Your encrypted workspace provisioning is active—check your email or sign in at ${PORTAL_DOMAIN}.`}
             </span>
             <button
               type="button"
@@ -942,7 +1166,9 @@ export function ProductWebsite({
               </h2>
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                 Every plan includes automatic Let&apos;s Encrypt TLS 1.3, browser-side AES-256-GCM
-                encryption, and password-gated access to your portal.
+                encryption, and password-gated access to your portal. Pay privately with{' '}
+                <strong className="font-semibold text-slate-900 dark:text-white">Monero (XMR)</strong>{' '}
+                or 300+ cryptocurrencies via NOWPayments &amp; direct non-custodial wallets.
               </p>
             </div>
 
@@ -1198,27 +1424,52 @@ export function ProductWebsite({
           </div>
         </section>
 
-        {/* 08. Conversion — Self-Serve Checkout & Portal Provisioning */}
+        {/* 08. Conversion — Crypto Primary Checkout (Monero XMR & NOWPayments) + Stripe Demo */}
         <section
           id="start"
           className="py-16 border-t border-slate-200 dark:border-slate-800"
         >
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
-            <div className="lg:col-span-5 space-y-3">
-              <p className="text-xs font-medium text-blue-700 dark:text-blue-400">
-                {stripeEnabled
-                  ? 'Self-Serve Stripe Checkout · Instant Activation'
-                  : 'Guided Portal Activation · Flat-Rate Team Plans'}
-              </p>
+            <div className="lg:col-span-5 space-y-4">
+              <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-emerald-50 dark:bg-emerald-950/50 border border-emerald-200 dark:border-emerald-900 text-xs font-medium text-emerald-800 dark:text-emerald-300">
+                <Coins className="w-3.5 h-3.5 shrink-0" />
+                <span>Live Crypto Checkout · Monero (XMR) &amp; 300+ Coins</span>
+              </div>
               <h2 className="font-display text-2xl sm:text-3xl font-semibold tracking-tight text-slate-900 dark:text-white">
-                Launch your encrypted mail portal in minutes
+                Pay privately with crypto &amp; launch in minutes
               </h2>
               <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
                 Start on Starter ($19/mo for 3 seats) or Pro Team ($49/mo for up to 25 seats + 15
                 Nylas v3 Agent Accounts) with automatic Let&apos;s Encrypt TLS 1.3 and browser-side
-                AES-256-GCM sealing—no per-seat surprise billing.
+                AES-256-GCM sealing. Settle privately in{' '}
+                <strong className="font-semibold text-slate-900 dark:text-white">Monero (XMR)</strong>{' '}
+                or 300+ coins via NOWPayments hosted invoices or direct non-custodial wallet transfer.
               </p>
-              <div className="pt-2 flex flex-col items-start gap-2">
+
+              <div className="p-4 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521] space-y-2 text-xs">
+                <div className="font-semibold text-slate-900 dark:text-white flex items-center gap-2">
+                  <ShieldCheck className="w-4 h-4 text-emerald-600 dark:text-emerald-400 shrink-0" />
+                  <span>Privacy-First Payment Rails</span>
+                </div>
+                <ul className="space-y-1.5 text-slate-600 dark:text-slate-300">
+                  <li>
+                    <strong className="text-slate-900 dark:text-white">Monero (XMR) Default:</strong>{' '}
+                    Ring-signature private settlement with zero card trail.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900 dark:text-white">NOWPayments + Direct Fallback:</strong>{' '}
+                    Hosted 300+ coin checkout with HMAC-SHA512 IPN verification plus direct wallet support.
+                  </li>
+                  <li>
+                    <strong className="text-slate-900 dark:text-white">Stripe Card Billing:</strong>{' '}
+                    {stripeEnabled && !stripeDemoMode
+                      ? 'Live alongside crypto checkout.'
+                      : 'Available in Demo Preview mode while crypto checkout is live.'}
+                  </li>
+                </ul>
+              </div>
+
+              <div className="pt-1 flex flex-col items-start gap-2">
                 <button
                   type="button"
                   onClick={() => handleOpenPortal('mail')}
@@ -1247,40 +1498,433 @@ export function ProductWebsite({
             </div>
 
             <div className="lg:col-span-7 p-6 rounded-xl border border-slate-200 dark:border-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521]">
-              {submittedRecord ? (
+              {cryptoCheckoutResult ? (
                 <div className="space-y-4">
+                  <div className="flex flex-wrap items-center justify-between gap-2 pb-3 border-b border-slate-200 dark:border-slate-800">
+                    <div>
+                      <p className="text-xs font-medium text-emerald-700 dark:text-emerald-400">
+                        {cryptoCheckoutResult.mode === 'direct-wallet'
+                          ? 'Direct Non-Custodial Wallet Settlement'
+                          : cryptoCheckoutResult.mode === 'nowpayments'
+                            ? 'NOWPayments Hosted Crypto Invoice'
+                            : 'Crypto Payment Order Queued'}
+                      </p>
+                      <h3 className="font-display text-lg font-semibold text-slate-900 dark:text-white mt-0.5">
+                        Order {cryptoCheckoutResult.order.orderId}
+                      </h3>
+                    </div>
+                    <span className="px-2.5 py-1 text-xs font-mono font-semibold rounded-md bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-slate-900 dark:text-slate-100">
+                      ${cryptoCheckoutResult.order.amountUsd} USD ·{' '}
+                      {cryptoCheckoutResult.order.currency.toUpperCase()}
+                    </span>
+                  </div>
+
+                  {cryptoCheckoutResult.fallbackReason && (
+                    <p className="text-xs text-amber-800 dark:text-amber-300 bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 rounded-lg px-3 py-2">
+                      Switched automatically to Direct Non-Custodial Wallet fallback ({cryptoCheckoutResult.fallbackReason}).
+                    </p>
+                  )}
+
+                  {cryptoCheckoutResult.mode === 'nowpayments' && cryptoCheckoutResult.checkoutUrl && (
+                    <div className="space-y-3 text-sm text-slate-600 dark:text-slate-300">
+                      <p>
+                        Your NOWPayments invoice is ready for{' '}
+                        <span className="font-mono text-xs text-slate-900 dark:text-white">
+                          {cryptoCheckoutResult.order.email}
+                        </span>{' '}
+                        ({cryptoCheckoutResult.order.plan.toUpperCase()} ·{' '}
+                        {cryptoCheckoutResult.order.billing}). Complete payment in{' '}
+                        <strong>{cryptoCheckoutResult.order.currency.toUpperCase()}</strong> or any
+                        supported coin—activation triggers automatically via verified IPN webhook.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <a
+                          href={cryptoCheckoutResult.checkoutUrl}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 text-white"
+                        >
+                          <span>Open NOWPayments Checkout</span>
+                          <ExternalLink className="w-3.5 h-3.5" />
+                        </a>
+                        <button
+                          type="button"
+                          onClick={() => setCryptoCheckoutResult(null)}
+                          className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                        >
+                          Start another order
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {cryptoCheckoutResult.mode === 'direct-wallet' && (
+                    <div className="space-y-4">
+                      <div className="p-4 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 space-y-3">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-xs">
+                          <span className="text-slate-500 dark:text-slate-400">
+                            Network:{' '}
+                            <strong className="text-slate-900 dark:text-white">
+                              {cryptoCheckoutResult.order.walletNetwork}
+                            </strong>
+                          </span>
+                          {cryptoCheckoutResult.order.estimatedCryptoAmount && (
+                            <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                              ≈ {cryptoCheckoutResult.order.estimatedCryptoAmount}{' '}
+                              {cryptoCheckoutResult.order.currency.toUpperCase()}
+                            </span>
+                          )}
+                        </div>
+
+                        <div className="space-y-1">
+                          <span className="block text-xs font-medium text-slate-600 dark:text-slate-400">
+                            Send exact USD equivalent to this non-custodial address:
+                          </span>
+                          <div className="flex items-center gap-2">
+                            <code className="flex-1 px-3 py-2 text-xs font-mono rounded-lg bg-slate-50 dark:bg-slate-950 border border-slate-200 dark:border-slate-800 text-slate-900 dark:text-slate-100 break-all">
+                              {cryptoCheckoutResult.order.walletAddress}
+                            </code>
+                            <button
+                              type="button"
+                              onClick={() =>
+                                void handleCopy(cryptoCheckoutResult.order.walletAddress || '')
+                              }
+                              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-medium rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-slate-800 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-700 shrink-0"
+                            >
+                              <Copy className="w-3.5 h-3.5" />
+                              <span>
+                                {copiedValue === cryptoCheckoutResult.order.walletAddress
+                                  ? 'Copied'
+                                  : 'Copy'}
+                              </span>
+                            </button>
+                          </div>
+                        </div>
+
+                        {cryptoCheckoutResult.order.paymentUri && (
+                          <div className="flex flex-wrap items-center justify-between gap-2 pt-1 text-xs">
+                            <a
+                              href={cryptoCheckoutResult.order.paymentUri}
+                              className="inline-flex items-center gap-1.5 font-medium text-blue-700 dark:text-blue-400 hover:underline"
+                            >
+                              <Wallet className="w-3.5 h-3.5" />
+                              <span>Open in Local Wallet App</span>
+                            </a>
+                            <span className="text-slate-500 dark:text-slate-400">
+                              Ref: <span className="font-mono">{cryptoCheckoutResult.order.orderId}</span>
+                            </span>
+                          </div>
+                        )}
+                      </div>
+
+                      {cryptoCheckoutResult.order.status === 'tx_submitted' &&
+                      cryptoCheckoutResult.order.txHash ? (
+                        <div className="p-4 rounded-lg border border-emerald-200 dark:border-emerald-900 bg-emerald-50 dark:bg-emerald-950/40 space-y-2 text-xs text-emerald-900 dark:text-emerald-200">
+                          <p className="font-semibold flex items-center gap-1.5">
+                            <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
+                            <span>Transaction hash submitted for confirmation</span>
+                          </p>
+                          <p className="font-mono break-all text-emerald-800 dark:text-emerald-300">
+                            TX: {cryptoCheckoutResult.order.txHash}
+                          </p>
+                          <p>
+                            Your workspace activation for{' '}
+                            <span className="font-mono">{cryptoCheckoutResult.order.email}</span> is
+                            queued for on-chain verification.
+                          </p>
+                        </div>
+                      ) : (
+                        <form
+                          onSubmit={(e) => void handleSubmitCryptoTxHash(e)}
+                          className="space-y-2.5"
+                        >
+                          <label
+                            htmlFor="crypto-tx-hash"
+                            className="block text-xs font-medium text-slate-700 dark:text-slate-300"
+                          >
+                            Already sent? Paste your transaction hash (TXID) to speed up activation:
+                          </label>
+                          {txError && (
+                            <p
+                              role="alert"
+                              className="text-xs text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border border-red-200 dark:border-red-900 rounded-lg px-3 py-2"
+                            >
+                              {txError}
+                            </p>
+                          )}
+                          <div className="flex flex-col sm:flex-row gap-2">
+                            <input
+                              id="crypto-tx-hash"
+                              type="text"
+                              value={txHashInput}
+                              onChange={(e) => setTxHashInput(e.target.value)}
+                              placeholder="64-character Monero / BTC TXID or 0x hash..."
+                              className="flex-1 px-3 py-2 text-xs font-mono rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-slate-900 dark:text-slate-100"
+                            />
+                            <button
+                              type="submit"
+                              disabled={txSubmitting}
+                              className="px-4 py-2 text-xs font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 disabled:opacity-60 text-white whitespace-nowrap shrink-0"
+                            >
+                              {txSubmitting ? 'Submitting...' : 'Submit TX Hash'}
+                            </button>
+                          </div>
+                        </form>
+                      )}
+
+                      <div className="flex flex-wrap items-center gap-3 pt-1">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenPortal('mail')}
+                          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white"
+                        >
+                          <span>Open {PORTAL_DOMAIN}</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setCryptoCheckoutResult(null);
+                            setTxHashInput('');
+                            setTxError(null);
+                          }}
+                          className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                        >
+                          Configure another order
+                        </button>
+                      </div>
+                    </div>
+                  )}
+
+                  {cryptoCheckoutResult.mode === 'crypto-request' && (
+                    <div className="space-y-3 text-sm text-slate-600 dark:text-slate-300">
+                      <p>
+                        Your crypto order (<span className="font-mono text-xs">{cryptoCheckoutResult.order.orderId}</span>) for{' '}
+                        <span className="font-mono text-xs">{cryptoCheckoutResult.order.email}</span>{' '}
+                        ({cryptoCheckoutResult.order.plan.toUpperCase()} ·{' '}
+                        {cryptoCheckoutResult.order.billing} · ${cryptoCheckoutResult.order.amountUsd}{' '}
+                        USD in {cryptoCheckoutResult.order.currency.toUpperCase()}) is recorded. We
+                        will send your private Monero (XMR) / NOWPayments invoice link immediately.
+                      </p>
+                      <div className="flex flex-wrap items-center gap-3">
+                        <button
+                          type="button"
+                          onClick={() => handleOpenPortal('mail')}
+                          className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white"
+                        >
+                          <span>Open {PORTAL_DOMAIN}</span>
+                          <ArrowRight className="w-3.5 h-3.5" />
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setCryptoCheckoutResult(null)}
+                          className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
+                        >
+                          Edit order
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              ) : submittedRecord ? (
+                <div className="space-y-4">
+                  <div className="inline-flex items-center gap-2 px-2.5 py-1 rounded-full bg-amber-50 dark:bg-amber-950/40 border border-amber-200 dark:border-amber-900 text-xs font-medium text-amber-800 dark:text-amber-300">
+                    <CreditCard className="w-3.5 h-3.5" />
+                    <span>Stripe Demo Preview · No Card Charged</span>
+                  </div>
                   <p className="font-display text-lg font-semibold text-slate-900 dark:text-white">
-                    Workspace activation recorded
+                    Demo session simulated ({submittedRecord.demoSessionId || submittedRecord.id})
                   </p>
                   <p className="text-sm text-slate-600 dark:text-slate-300 leading-relaxed">
-                    Reference <span className="font-mono text-xs">{submittedRecord.id}</span> for{' '}
+                    Workspace details captured for{' '}
                     <span className="font-mono text-xs">{submittedRecord.email}</span> (
                     {submittedRecord.plan.toUpperCase()} · {submittedRecord.billing} ·{' '}
                     {submittedRecord.seats} seats
-                    {submittedRecord.domain ? ` · ${submittedRecord.domain}` : ''}). Your onboarding
-                    checklist and DNS setup instructions are queued, and existing portal members can
-                    enter <span className="font-mono text-xs">{PORTAL_DOMAIN}</span> now.
+                    {submittedRecord.domain ? ` · ${submittedRecord.domain}` : ''}).{' '}
+                    {submittedRecord.message ||
+                      'Stripe card billing is currently in Demo Preview mode. Switch to Monero (XMR) or crypto checkout for instant live activation.'}
                   </p>
                   <div className="flex flex-wrap items-center gap-3">
                     <button
                       type="button"
-                      onClick={() => handleOpenPortal('mail')}
-                      className="inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white"
+                      onClick={() => {
+                        setSubmittedRecord(null);
+                        setPaymentMethod('crypto');
+                      }}
+                      className="inline-flex items-center gap-2 px-4 py-2.5 text-xs font-medium rounded-lg bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500 text-white"
                     >
-                      <span>Open {PORTAL_DOMAIN}</span>
-                      <ArrowRight className="w-3.5 h-3.5" />
+                      <Coins className="w-3.5 h-3.5" />
+                      <span>Activate Now with Monero (XMR) / Crypto</span>
                     </button>
                     <button
                       type="button"
                       onClick={() => setSubmittedRecord(null)}
                       className="px-3 py-2 text-xs font-medium text-slate-600 dark:text-slate-300 hover:text-slate-900 dark:hover:text-white"
                     >
-                      Configure another workspace
+                      Back to form
                     </button>
                   </div>
                 </div>
               ) : (
                 <form onSubmit={(e) => void handleOnboardingSubmit(e)} className="space-y-4">
+                  {/* Payment Method Switcher: Crypto Primary + Stripe Demo */}
+                  <div
+                    role="tablist"
+                    aria-label="Payment method"
+                    className="grid grid-cols-1 sm:grid-cols-2 gap-2 p-1 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800"
+                  >
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={paymentMethod === 'crypto'}
+                      onClick={() => {
+                        setPaymentMethod('crypto');
+                        setFormError(null);
+                      }}
+                      className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors ${
+                        paymentMethod === 'crypto'
+                          ? 'bg-emerald-700 dark:bg-emerald-600 text-white shadow-sm'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <Coins className="w-4 h-4 shrink-0" />
+                        <span>Pay with Crypto (XMR)</span>
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 text-[11px] rounded font-mono ${
+                          paymentMethod === 'crypto'
+                            ? 'bg-emerald-900/40 text-emerald-100'
+                            : 'bg-emerald-100 dark:bg-emerald-950 text-emerald-800 dark:text-emerald-300'
+                        }`}
+                      >
+                        Live
+                      </span>
+                    </button>
+
+                    <button
+                      type="button"
+                      role="tab"
+                      aria-selected={paymentMethod === 'stripe'}
+                      onClick={() => {
+                        setPaymentMethod('stripe');
+                        setFormError(null);
+                      }}
+                      className={`flex items-center justify-between gap-2 px-3.5 py-2.5 rounded-lg text-xs font-semibold transition-colors ${
+                        paymentMethod === 'stripe'
+                          ? 'bg-slate-900 dark:bg-slate-700 text-white shadow-sm'
+                          : 'text-slate-700 dark:text-slate-300 hover:bg-slate-50 dark:hover:bg-slate-800'
+                      }`}
+                    >
+                      <span className="inline-flex items-center gap-2">
+                        <CreditCard className="w-4 h-4 shrink-0" />
+                        <span>Card via Stripe</span>
+                      </span>
+                      <span
+                        className={`px-2 py-0.5 text-[11px] rounded font-mono ${
+                          paymentMethod === 'stripe'
+                            ? 'bg-amber-400/20 text-amber-200'
+                            : 'bg-amber-100 dark:bg-amber-950 text-amber-800 dark:text-amber-300'
+                        }`}
+                      >
+                        {stripeEnabled && !stripeDemoMode ? 'Live' : 'Demo'}
+                      </span>
+                    </button>
+                  </div>
+
+                  {paymentMethod === 'stripe' && (!stripeEnabled || stripeDemoMode) && (
+                    <div className="p-3 rounded-lg bg-amber-50 dark:bg-amber-950/30 border border-amber-200 dark:border-amber-900/70 text-xs text-amber-900 dark:text-amber-200 leading-relaxed">
+                      <strong>Stripe Demo Mode:</strong> Card checkout runs in preview mode right
+                      now (no charge is made). For immediate live workspace activation, choose{' '}
+                      <button
+                        type="button"
+                        onClick={() => setPaymentMethod('crypto')}
+                        className="underline font-semibold"
+                      >
+                        Pay with Crypto (Monero XMR &amp; 300+ coins)
+                      </button>
+                      .
+                    </div>
+                  )}
+
+                  {paymentMethod === 'crypto' && (
+                    <div className="space-y-3 p-3.5 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-800">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                          Select Cryptocurrency
+                        </span>
+                        <span className="text-xs text-slate-500 dark:text-slate-400">
+                          {cryptoConfig.nowPaymentsEnabled && cryptoConfig.directWalletEnabled
+                            ? 'NOWPayments + Direct Wallet Ready'
+                            : cryptoConfig.nowPaymentsEnabled
+                              ? cryptoConfig.nowPaymentsSandbox
+                                ? 'NOWPayments Sandbox Active'
+                                : 'NOWPayments Live (300+ Coins)'
+                              : cryptoConfig.directWalletEnabled
+                                ? 'Direct Non-Custodial Wallet Live'
+                                : 'NOWPayments + Direct XMR Fallback'}
+                        </span>
+                      </div>
+
+                      <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                        {CRYPTO_CHOICES.map((coin) => {
+                          const selected = cryptoCurrency === coin.code;
+                          return (
+                            <button
+                              key={coin.code}
+                              type="button"
+                              onClick={() => setCryptoCurrency(coin.code)}
+                              className={`p-2.5 rounded-lg border text-left transition-colors ${
+                                selected
+                                  ? 'border-emerald-600 dark:border-emerald-500 bg-emerald-50 dark:bg-emerald-950/40'
+                                  : 'border-slate-200 dark:border-slate-700 bg-slate-50/70 dark:bg-slate-950/50 hover:border-slate-300 dark:hover:border-slate-600'
+                              }`}
+                            >
+                              <div className="flex items-center justify-between gap-1">
+                                <span className="text-xs font-semibold text-slate-900 dark:text-white">
+                                  {coin.label}
+                                </span>
+                                {coin.featured && (
+                                  <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-emerald-600 text-white">
+                                    XMR
+                                  </span>
+                                )}
+                              </div>
+                              <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
+                                {coin.sublabel}
+                              </div>
+                            </button>
+                          );
+                        })}
+                      </div>
+
+                      {cryptoConfig.nowPaymentsEnabled && cryptoConfig.directWalletEnabled && (
+                        <div className="flex flex-wrap items-center gap-2 pt-1 text-xs">
+                          <span className="text-slate-500 dark:text-slate-400">Checkout rail:</span>
+                          {(
+                            [
+                              { id: 'auto', label: 'NOWPayments Hosted (Auto)' },
+                              { id: 'direct', label: 'Direct Non-Custodial Wallet' },
+                            ] as const
+                          ).map((option) => (
+                            <button
+                              key={option.id}
+                              type="button"
+                              onClick={() => setCryptoRail(option.id)}
+                              className={`px-2.5 py-1 rounded-md border text-xs font-medium ${
+                                cryptoRail === option.id
+                                  ? 'border-emerald-600 bg-emerald-50 dark:bg-emerald-950/50 text-emerald-800 dark:text-emerald-200'
+                                  : 'border-slate-200 dark:border-slate-700 text-slate-600 dark:text-slate-300'
+                              }`}
+                            >
+                              {option.label}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </div>
+                  )}
+
                   {formError && (
                     <p
                       role="alert"
@@ -1386,24 +2030,44 @@ export function ProductWebsite({
                     </div>
                   </div>
 
-                  <div className="flex flex-wrap items-center justify-between gap-4 pt-2">
-                    <span className="text-xs text-slate-500 dark:text-slate-400">
-                      {stripeEnabled
-                        ? 'Secure Stripe Checkout · Cancel anytime · Automatic Let’s Encrypt TLS'
-                        : 'Flat-rate team billing · Dedicated password gate · Auto Let’s Encrypt TLS'}
-                    </span>
+                  <div className="flex flex-wrap items-center justify-between gap-4 pt-2 border-t border-slate-200 dark:border-slate-800">
+                    <div className="text-xs text-slate-600 dark:text-slate-300">
+                      <span className="font-mono font-semibold text-slate-900 dark:text-white">
+                        Total: ${currentOrderTotalUsd} USD
+                      </span>{' '}
+                      ({billingCycle === 'annual' ? '12 months · save 18%' : 'monthly'}) ·{' '}
+                      {paymentMethod === 'crypto'
+                        ? cryptoCurrency === 'xmr'
+                          ? 'Monero (XMR) private checkout'
+                          : cryptoCurrency === 'any'
+                            ? '300+ coins via NOWPayments'
+                            : `${cryptoCurrency.toUpperCase()} settlement`
+                        : 'Stripe Demo Preview'}
+                    </div>
                     <button
                       type="submit"
                       disabled={submitting}
-                      className="inline-flex items-center gap-2 px-5 py-2.5 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 disabled:opacity-60 text-white whitespace-nowrap shrink-0"
+                      className={`inline-flex items-center gap-2 px-5 py-2.5 text-xs font-medium rounded-lg disabled:opacity-60 text-white whitespace-nowrap shrink-0 transition-colors ${
+                        paymentMethod === 'crypto'
+                          ? 'bg-emerald-700 hover:bg-emerald-800 dark:bg-emerald-600 dark:hover:bg-emerald-500'
+                          : 'bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500'
+                      }`}
                     >
-                      {stripeEnabled && <CreditCard className="w-3.5 h-3.5" />}
+                      {paymentMethod === 'crypto' ? (
+                        <Coins className="w-3.5 h-3.5" />
+                      ) : (
+                        <CreditCard className="w-3.5 h-3.5" />
+                      )}
                       <span>
                         {submitting
-                          ? 'Processing...'
-                          : stripeEnabled
-                            ? 'Continue to Stripe Checkout'
-                            : 'Activate Portal Workspace'}
+                          ? 'Creating Invoice...'
+                          : paymentMethod === 'crypto'
+                            ? cryptoCurrency === 'xmr'
+                              ? `Pay $${currentOrderTotalUsd} in Monero (XMR)`
+                              : `Pay $${currentOrderTotalUsd} with Crypto`
+                            : stripeEnabled && !stripeDemoMode
+                              ? 'Continue to Stripe Checkout'
+                              : 'Preview Stripe Checkout (Demo)'}
                       </span>
                     </button>
                   </div>

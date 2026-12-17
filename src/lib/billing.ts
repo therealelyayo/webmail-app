@@ -49,6 +49,7 @@ export const PLAN_CATALOG: Record<BillingPlanId, PlanPricingSpec> = {
 
 export interface StripeRuntimeConfig {
   configured: boolean;
+  demoMode: boolean;
   secretKey: string;
   webhookSecret: string;
   priceIds: Partial<Record<`${BillingPlanId}_${BillingCycle}`, string>>;
@@ -59,14 +60,18 @@ export function resolveStripeRuntimeConfig(
 ): StripeRuntimeConfig {
   const secretKey = (env.STRIPE_SECRET_KEY || '').trim();
   const webhookSecret = (env.STRIPE_WEBHOOK_SECRET || '').trim();
-  const configured = Boolean(
+  const explicitDemo = (env.STRIPE_DEMO_MODE || '').trim().toLowerCase() === 'true';
+  const hasKey = Boolean(
     secretKey &&
       secretKey !== 'MY_STRIPE_SECRET_KEY' &&
       (secretKey.startsWith('sk_') || secretKey.startsWith('rk_'))
   );
+  const demoMode = explicitDemo || !hasKey;
+  const configured = hasKey && !explicitDemo;
 
   return {
     configured,
+    demoMode,
     secretKey,
     webhookSecret,
     priceIds: {
