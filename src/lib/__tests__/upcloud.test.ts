@@ -45,6 +45,8 @@ test('buildUpCloudCloudInit generates hardened bash bootstrap script with swap +
     nylasApiKey: 'key_456',
     portalAccessPassword: 'secret-portal-pass',
     geminiApiKey: 'gemini-test-key',
+    stripeSecretKey: 'rk_test_123456',
+    stripeWebhookSecret: 'whsec_test_789',
     hostPort: 80,
     containerPort: 8080,
   });
@@ -52,6 +54,8 @@ test('buildUpCloudCloudInit generates hardened bash bootstrap script with swap +
   assert.match(cloudInit, /chmod 600 \/etc\/webmailclient\/app\.env/);
   assert.match(cloudInit, /PORTAL_ACCESS_PASSWORD=secret-portal-pass/);
   assert.match(cloudInit, /GEMINI_API_KEY=gemini-test-key/);
+  assert.match(cloudInit, /STRIPE_SECRET_KEY=rk_test_123456/);
+  assert.match(cloudInit, /STRIPE_WEBHOOK_SECRET=whsec_test_789/);
   assert.match(cloudInit, /fallocate -l 2G \/swapfile/);
   assert.match(cloudInit, /\/etc\/webmailclient\/Caddyfile/);
   assert.match(cloudInit, /portal\.webmailclient\.ai/);
