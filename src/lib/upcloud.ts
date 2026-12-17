@@ -48,6 +48,14 @@ export interface UpCloudCloudInitOptions {
   jwtSecret?: string;
   portalAccessPassword?: string;
   geminiApiKey?: string;
+  stripeSecretKey?: string;
+  stripeWebhookSecret?: string;
+  stripePriceStarterMonthly?: string;
+  stripePriceStarterAnnual?: string;
+  stripePriceProMonthly?: string;
+  stripePriceProAnnual?: string;
+  stripePriceEnterpriseMonthly?: string;
+  stripePriceEnterpriseAnnual?: string;
   hostPort?: number;
   containerPort?: number;
 }
@@ -212,6 +220,14 @@ export function buildUpCloudCloudInit(options: UpCloudCloudInitOptions): string 
     `JWT_SECRET=${sanitizeEnvValue(options.jwtSecret)}`,
     `PORTAL_ACCESS_PASSWORD=${sanitizeEnvValue(options.portalAccessPassword)}`,
     `GEMINI_API_KEY=${sanitizeEnvValue(options.geminiApiKey)}`,
+    `STRIPE_SECRET_KEY=${sanitizeEnvValue(options.stripeSecretKey)}`,
+    `STRIPE_WEBHOOK_SECRET=${sanitizeEnvValue(options.stripeWebhookSecret)}`,
+    `STRIPE_PRICE_STARTER_MONTHLY=${sanitizeEnvValue(options.stripePriceStarterMonthly)}`,
+    `STRIPE_PRICE_STARTER_ANNUAL=${sanitizeEnvValue(options.stripePriceStarterAnnual)}`,
+    `STRIPE_PRICE_PRO_MONTHLY=${sanitizeEnvValue(options.stripePriceProMonthly)}`,
+    `STRIPE_PRICE_PRO_ANNUAL=${sanitizeEnvValue(options.stripePriceProAnnual)}`,
+    `STRIPE_PRICE_ENTERPRISE_MONTHLY=${sanitizeEnvValue(options.stripePriceEnterpriseMonthly)}`,
+    `STRIPE_PRICE_ENTERPRISE_ANNUAL=${sanitizeEnvValue(options.stripePriceEnterpriseAnnual)}`,
   ].join('\n');
 
   const caddyContent = buildCaddyfile({
