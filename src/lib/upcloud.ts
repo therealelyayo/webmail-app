@@ -312,6 +312,193 @@ export function buildUpCloudCloudInit(options: UpCloudCloudInitOptions): string 
   ].join('\n');
 }
 
+export interface UpCloudBundleCloudInitOptions {
+  uploadToken: string;
+  expectedSha256: string;
+  appUrl?: string;
+  portalDomain?: string;
+  websiteDomain?: string;
+  nylasClientId?: string;
+  nylasApiKey?: string;
+  nylasApiUri?: string;
+  jwtSecret?: string;
+  portalAccessPassword?: string;
+  geminiApiKey?: string;
+  hostPort?: number;
+  containerPort?: number;
+  directPort?: number;
+}
+
+/**
+ * Generates a hardened cloud-init bootstrap script that accepts a single
+ * token-authenticated, SHA-256-verified .tar.gz source bundle over port 8080,
+ * immediately shuts down the one-shot receiver, builds the Docker image, and
+ * launches webmailclient + Caddy automatic Let's Encrypt HTTPS proxy.
+ */
+export function buildUpCloudBundleCloudInit(options: UpCloudBundleCloudInitOptions): string {
+  const uploadToken = options.uploadToken.trim();
+  if (!/^[a-f0-9]{32,128}$/i.test(uploadToken)) {
+    throw new Error('Invalid uploadToken format (expected 32-128 hex characters).');
+  }
+  const expectedSha256 = options.expectedSha256.trim().toLowerCase();
+  if (!/^[a-f0-9]{64}$/.test(expectedSha256)) {
+    throw new Error('Invalid expectedSha256 format (expected 64 hex characters).');
+  }
+
+  const hostPort = Number.isInteger(options.hostPort) && (options.hostPort as number) > 0 ? options.hostPort! : 80;
+  const containerPort =
+    Number.isInteger(options.containerPort) && (options.containerPort as number) > 0
+      ? options.containerPort!
+      : 8080;
+  const directPort =
+    Number.isInteger(options.directPort) && (options.directPort as number) > 0
+      ? options.directPort!
+      : 8880;
+
+  const portalDomain = sanitizeEnvValue(options.portalDomain) || PORTAL_DOMAIN;
+  const websiteDomain = sanitizeEnvValue(options.websiteDomain) || PRODUCT_WEBSITE_DOMAIN;
+  const customAppUrl = sanitizeEnvValue(options.appUrl) || `https://${portalDomain}`;
+  const envContent = [
+    'NODE_ENV=production',
+    `PORT=${containerPort}`,
+    `APP_URL=${customAppUrl}`,
+    `NYLAS_CLIENT_ID=${sanitizeEnvValue(options.nylasClientId)}`,
+    `NYLAS_API_KEY=${sanitizeEnvValue(options.nylasApiKey)}`,
+    `NYLAS_API_URI=${sanitizeEnvValue(options.nylasApiUri) || 'https://api.us.nylas.com'}`,
+    `JWT_SECRET=${sanitizeEnvValue(options.jwtSecret)}`,
+    `PORTAL_ACCESS_PASSWORD=${sanitizeEnvValue(options.portalAccessPassword)}`,
+    `GEMINI_API_KEY=${sanitizeEnvValue(options.geminiApiKey)}`,
+  ].join('\n');
+
+  const caddyContent = buildCaddyfile({
+    portalDomain,
+    websiteDomain,
+    upstream: `webmailclient:${containerPort}`,
+  }).trimEnd();
+
+  return [
+    '#!/bin/bash',
+    'set -euxo pipefail',
+    'exec > >(tee -a /var/log/webmailclient-bootstrap.log) 2>&1',
+    'export DEBIAN_FRONTEND=noninteractive',
+    '',
+    '# Provision 2GB swapfile so npm install + vite build never OOM on smaller nodes',
+    'if [ ! -f /swapfile ]; then',
+    '  fallocate -l 2G /swapfile || dd if=/dev/zero of=/swapfile bs=1M count=2048',
+    '  chmod 600 /swapfile',
+    '  mkswap /swapfile',
+    '  swapon /swapfile',
+    '  echo "/swapfile none swap sw 0 0" >> /etc/fstab',
+    'fi',
+    '',
+    '# Wait for apt locks, then install Docker, curl, and Python 3',
+    'for i in $(seq 1 30); do',
+    '  if apt-get -o DPkg::Lock::Timeout=30 update && apt-get -o DPkg::Lock::Timeout=30 install -y docker.io curl ca-certificates python3; then',
+    '    break',
+    '  fi',
+    '  sleep 5',
+    'done',
+    '',
+    'systemctl enable --now docker',
+    '',
+    'if command -v ufw >/dev/null 2>&1; then',
+    `  ufw allow ${hostPort}/tcp || true`,
+    '  ufw allow 443/tcp || true',
+    '  ufw allow 443/udp || true',
+    `  ufw allow ${directPort}/tcp || true`,
+    'fi',
+    '',
+    'mkdir -p /etc/webmailclient',
+    "cat <<'WEBMAIL_ENV_EOF' > /etc/webmailclient/app.env",
+    envContent,
+    'WEBMAIL_ENV_EOF',
+    'chmod 600 /etc/webmailclient/app.env',
+    'chown root:root /etc/webmailclient/app.env',
+    '',
+    "cat <<'WEBMAIL_CADDY_EOF' > /etc/webmailclient/Caddyfile",
+    caddyContent,
+    'WEBMAIL_CADDY_EOF',
+    'chmod 644 /etc/webmailclient/Caddyfile',
+    'chown root:root /etc/webmailclient/Caddyfile',
+    '',
+    '# Start one-shot SHA-256-verified bundle receiver (auto-exits after verified upload or 10m timeout)',
+    "cat <<'WEBMAIL_RECV_EOF' > /tmp/webmail_receiver.py",
+    'import hashlib, hmac, http.server, json, sys, threading',
+    `TOKEN = "${uploadToken}"`,
+    `EXPECTED_SHA = "${expectedSha256}"`,
+    `PORT = ${directPort}`,
+    'MAX_BYTES = 50 * 1024 * 1024',
+    'DEST = "/tmp/webmailclient-bundle.tar.gz"',
+    'done = threading.Event()',
+    'class Handler(http.server.BaseHTTPRequestHandler):',
+    '    def log_message(self, fmt, *args):',
+    '        sys.stderr.write(fmt % args + "\\n")',
+    '    def _auth(self):',
+    '        got = (self.headers.get("X-Deploy-Token") or "").strip()',
+    '        return hmac.compare_digest(got, TOKEN)',
+    '    def _send(self, code, obj):',
+    '        raw = json.dumps(obj).encode("utf-8")',
+    '        self.send_response(code)',
+    '        self.send_header("Content-Type", "application/json")',
+    '        self.send_header("Content-Length", str(len(raw)))',
+    '        self.end_headers()',
+    '        self.wfile.write(raw)',
+    '    def do_GET(self):',
+    '        if self.path != "/ready" or not self._auth():',
+    '            self._send(403, {"error": "forbidden"})',
+    '            return',
+    '        self._send(200, {"ready": True})',
+    '    def do_POST(self):',
+    '        if self.path != "/upload" or not self._auth():',
+    '            self._send(403, {"error": "forbidden"})',
+    '            return',
+    '        length = int(self.headers.get("Content-Length") or "0")',
+    '        if length <= 0 or length > MAX_BYTES:',
+    '            self._send(413, {"error": "invalid_size"})',
+    '            return',
+    '        h = hashlib.sha256()',
+    '        remaining = length',
+    '        with open(DEST, "wb") as f:',
+    '            while remaining > 0:',
+    '                chunk = self.rfile.read(min(65536, remaining))',
+    '                if not chunk:',
+    '                    break',
+    '                f.write(chunk)',
+    '                h.update(chunk)',
+    '                remaining -= len(chunk)',
+    '        digest = h.hexdigest()',
+    '        if not hmac.compare_digest(digest, EXPECTED_SHA):',
+    '            self._send(400, {"error": "sha256_mismatch", "got": digest})',
+    '            return',
+    '        self._send(200, {"accepted": True, "sha256": digest})',
+    '        done.set()',
+    'server = http.server.HTTPServer(("0.0.0.0", PORT), Handler)',
+    't = threading.Thread(target=server.serve_forever, daemon=True)',
+    't.start()',
+    'ok = done.wait(600)',
+    'server.shutdown()',
+    'server.server_close()',
+    'sys.exit(0 if ok else 1)',
+    'WEBMAIL_RECV_EOF',
+    '',
+    'python3 /tmp/webmail_receiver.py',
+    'rm -f /tmp/webmail_receiver.py',
+    '',
+    'rm -rf /opt/webmailclient',
+    'mkdir -p /opt/webmailclient',
+    'tar -xzf /tmp/webmailclient-bundle.tar.gz -C /opt/webmailclient',
+    'rm -f /tmp/webmailclient-bundle.tar.gz',
+    '',
+    'docker network create webmailnet || true',
+    "grep -q 'npm_config_legacy_peer_deps' /opt/webmailclient/Dockerfile || sed -i '/^FROM node:/a ENV npm_config_legacy_peer_deps=true' /opt/webmailclient/Dockerfile",
+    'docker build -t webmailclient:latest /opt/webmailclient',
+    'docker rm -f webmailclient caddy-ssl || true',
+    `docker run -d --name webmailclient --network webmailnet --restart unless-stopped --env-file /etc/webmailclient/app.env -p ${directPort}:${containerPort} webmailclient:latest`,
+    `docker run -d --name caddy-ssl --network webmailnet --restart unless-stopped -p ${hostPort}:80 -p 443:443 -p 443:443/udp -v /etc/webmailclient/Caddyfile:/etc/caddy/Caddyfile:ro -v caddy_data:/data -v caddy_config:/config caddy:2-alpine`,
+    '',
+  ].join('\n');
+}
+
 /**
  * Constructs a valid UpCloud REST API v1.3 POST /1.3/server request body.
  */

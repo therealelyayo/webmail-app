@@ -1,7 +1,11 @@
 import 'dotenv/config';
+import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
+import fs from 'node:fs/promises';
 import http from 'node:http';
+import os from 'node:os';
 import path from 'node:path';
+import { promisify } from 'node:util';
 import express, { type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { WebSocketServer, WebSocket } from 'ws';
@@ -60,6 +64,7 @@ import {
 } from './src/lib/portalAuth.ts';
 import {
   buildUpCloudAuthHeader,
+  buildUpCloudBundleCloudInit,
   buildUpCloudCloudInit,
   buildUpCloudCreateServerPayload,
   extractPublicIpv4,
@@ -135,7 +140,9 @@ interface AuthenticatedRequest extends Request {
   rawBody?: string;
 }
 
-const PORT = Number(process.env.PORT || 3000);
+const cliPortIdx = process.argv.indexOf('--port');
+const cliPort = cliPortIdx !== -1 ? Number(process.argv[cliPortIdx + 1]) : NaN;
+const PORT = Number(process.env.PORT || (Number.isFinite(cliPort) && cliPort > 0 ? cliPort : 3000));
 const IS_PROD = process.env.NODE_ENV === 'production';
 
 const PORTAL_SESSION_SECRET =
@@ -3378,6 +3385,358 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     }
   });
 
+  app.post('/api/v1/deploy/upcloud/bundle', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
+    const execFileAsync = promisify(execFile);
+    const tmpArchivePath = path.join(os.tmpdir(), `webmailclient-deploy-${crypto.randomBytes(8).toString('hex')}.tar.gz`);
+    try {
+      const authReq = req as AuthenticatedRequest;
+      if (authReq.authUser?.role !== 'admin') {
+        throw new ApiError({
+          status: 403,
+          code: 'FORBIDDEN',
+          title: 'Admin Role Required',
+          detail: 'Only workspace administrators may deploy bundles to UpCloud.',
+        });
+      }
+
+      const token = (process.env.UPCLOUD_TOKEN || '').trim();
+      const username = (process.env.UPCLOUD_USERNAME || '').trim();
+      const password = (process.env.UPCLOUD_PASSWORD || '').trim();
+      const sshPublicKey = (process.env.UPCLOUD_SSH_KEY || '').trim() || undefined;
+      const hasAuth = Boolean((token && token !== 'MY_UPCLOUD_TOKEN') || (username && password));
+      if (!hasAuth) {
+        res.status(200).json({
+          configured: false,
+          detail: 'Set UPCLOUD_TOKEN (or UPCLOUD_USERNAME + UPCLOUD_PASSWORD) in AI Studio Secrets before deploying.',
+        });
+        return;
+      }
+
+      const authHeader = buildUpCloudAuthHeader({ token, username, password });
+      const zone = validateUpCloudZone(
+        typeof req.body?.zone === 'string' ? req.body.zone : process.env.UPCLOUD_ZONE || 'uk-lon1'
+      );
+      const requestedPlan = sanitizeString(req.body?.plan || process.env.UPCLOUD_PLAN || '2xCPU-4GB', 40);
+      const title = sanitizeString(req.body?.title || 'webmailclient-ai-live', 64);
+      const hostname = sanitizeString(
+        req.body?.hostname || process.env.UPCLOUD_HOSTNAME || 'portal.webmailclient.ai',
+        64
+      );
+
+      // 1. Package current workspace cleanly (excluding secrets, build artifacts, and node_modules)
+      await execFileAsync(
+        'tar',
+        [
+          '--exclude=./node_modules',
+          '--exclude=./dist',
+          '--exclude=./.git',
+          '--exclude=./.aistudio',
+          '--exclude=./.playwright-cli',
+          '--exclude=./.env',
+          '--exclude=./.env.local',
+          '--exclude=./.env.production',
+          '--exclude=*.log',
+          '-czf',
+          tmpArchivePath,
+          '-C',
+          process.cwd(),
+          '.',
+        ],
+        { maxBuffer: 10 * 1024 * 1024 }
+      );
+
+      const bundleBuffer = await fs.readFile(tmpArchivePath);
+      const expectedSha256 = crypto.createHash('sha256').update(bundleBuffer).digest('hex');
+      const uploadToken = crypto.randomBytes(32).toString('hex');
+
+      // 2. Look up Ubuntu 24.04 LTS template
+      let templateUuid = (process.env.UPCLOUD_TEMPLATE_UUID || '').trim();
+      if (!templateUuid) {
+        const tplRes = await fetch(`${UPCLOUD_API_BASE}/storage/template`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (!tplRes.ok) {
+          throw new ApiError({
+            status: 502,
+            code: 'UPCLOUD_TEMPLATE_LOOKUP_FAILED',
+            title: 'UpCloud API Request Failed',
+            detail: `UpCloud /1.3/storage/template returned HTTP ${tplRes.status}.`,
+          });
+        }
+        const tplJson = (await tplRes.json()) as {
+          storages?: { storage?: UpCloudStorageTemplate[] };
+        };
+        templateUuid = selectUbuntuTemplateUuid(tplJson.storages?.storage || []);
+      }
+
+      // 3. Build hardened one-shot verified bundle receiver cloud-init script
+      const userData = buildUpCloudBundleCloudInit({
+        uploadToken,
+        expectedSha256,
+        appUrl: (process.env.UPCLOUD_APP_URL || '').trim() || 'https://portal.webmailclient.ai',
+        nylasClientId: process.env.NYLAS_CLIENT_ID,
+        nylasApiKey: process.env.NYLAS_API_KEY,
+        nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
+        jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
+        portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
+        geminiApiKey: process.env.GEMINI_API_KEY,
+        hostPort: 80,
+        containerPort: 8080,
+      });
+
+      // 3b. Optionally stop and remove previous webmailclient-ai server AFTER bundle & template are ready
+      const replaceExisting = Boolean(req.body?.replaceExisting);
+      let replaceUuid = sanitizeString(req.body?.replaceUuid, 64);
+      let previousIp: string | null = null;
+      if (replaceExisting || replaceUuid) {
+        const listRes = await fetch(`${UPCLOUD_API_BASE}/server`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (listRes.ok) {
+          const listJson = (await listRes.json()) as {
+            servers?: { server?: Array<{ uuid?: string; title?: string; state?: string; zone?: string }> };
+          };
+          const servers = listJson.servers?.server || [];
+          const match = replaceUuid
+            ? servers.find((s) => s.uuid === replaceUuid)
+            : servers.find((s) => s.title === title && s.uuid);
+          if (match?.uuid) {
+            replaceUuid = match.uuid;
+            const dRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(replaceUuid)}`, {
+              headers: { Authorization: authHeader, Accept: 'application/json' },
+            });
+            if (dRes.ok) {
+              const details = (await dRes.json()) as UpCloudServerResponse;
+              previousIp = extractPublicIpv4(details);
+              if (details.server?.state && details.server.state !== 'stopped') {
+                await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(replaceUuid)}/stop`, {
+                  method: 'POST',
+                  headers: {
+                    Authorization: authHeader,
+                    Accept: 'application/json',
+                    'Content-Type': 'application/json',
+                  },
+                  body: JSON.stringify({ stop_server: { stop_type: 'soft', timeout: '30' } }),
+                });
+                const stopStart = Date.now();
+                while (Date.now() - stopStart < 90_000) {
+                  await new Promise((r) => setTimeout(r, 3000));
+                  const pollRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(replaceUuid)}`, {
+                    headers: { Authorization: authHeader, Accept: 'application/json' },
+                  });
+                  if (pollRes.ok) {
+                    const pollJson = (await pollRes.json()) as UpCloudServerResponse;
+                    if (pollJson.server?.state === 'stopped') break;
+                  }
+                }
+              }
+              const delRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(replaceUuid)}?storages=1`, {
+                method: 'DELETE',
+                headers: { Authorization: authHeader, Accept: 'application/json' },
+              });
+              if (!delRes.ok && delRes.status !== 404) {
+                const delErr = (await delRes.json().catch(() => ({}))) as UpCloudServerResponse;
+                throw new ApiError({
+                  status: 502,
+                  code: delErr.error?.error_code || 'UPCLOUD_DELETE_FAILED',
+                  title: 'Could Not Remove Previous UpCloud Server',
+                  detail:
+                    delErr.error?.error_message ||
+                    `DELETE /1.3/server/${replaceUuid} returned HTTP ${delRes.status}.`,
+                });
+              }
+              await new Promise((r) => setTimeout(r, 3000));
+            }
+          }
+        }
+      }
+
+      // 4. Provision fresh UpCloud server
+      const candidatePlans = requestedPlan === '1xCPU-2GB' ? ['1xCPU-2GB'] : [requestedPlan, '1xCPU-2GB'];
+      let created: UpCloudServerResponse = {};
+      let usedPlan = requestedPlan;
+      let createOk = false;
+      let lastStatus = 502;
+
+      for (const planTry of candidatePlans) {
+        const payload = buildUpCloudCreateServerPayload({
+          zone,
+          title,
+          hostname,
+          plan: planTry,
+          templateUuid,
+          sshPublicKey,
+          userData,
+        });
+        const createRes = await fetch(`${UPCLOUD_API_BASE}/server`, {
+          method: 'POST',
+          headers: {
+            Authorization: authHeader,
+            Accept: 'application/json',
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(payload),
+        });
+        lastStatus = createRes.status;
+        created = (await createRes.json().catch(() => ({}))) as UpCloudServerResponse;
+        if (createRes.ok && created.server?.uuid) {
+          usedPlan = planTry;
+          createOk = true;
+          break;
+        }
+      }
+
+      if (!createOk || !created.server?.uuid) {
+        throw new ApiError({
+          status: 502,
+          code: created.error?.error_code || 'UPCLOUD_PROVISION_FAILED',
+          title: 'UpCloud Provisioning Failed',
+          detail: created.error?.error_message || `UpCloud /1.3/server returned HTTP ${lastStatus}.`,
+        });
+      }
+
+      const uuid = created.server.uuid;
+      let latest = created;
+      const bootStart = Date.now();
+      while (latest.server?.state !== 'started' && Date.now() - bootStart < 120_000) {
+        await new Promise((r) => setTimeout(r, 4000));
+        const pollRes = await fetch(`${UPCLOUD_API_BASE}/server/${encodeURIComponent(uuid)}`, {
+          headers: { Authorization: authHeader, Accept: 'application/json' },
+        });
+        if (pollRes.ok) {
+          latest = (await pollRes.json()) as UpCloudServerResponse;
+        }
+      }
+
+      const publicIp = extractPublicIpv4(latest);
+      const isPublicIpv4 =
+        typeof publicIp === 'string' &&
+        /^\d{1,3}(\.\d{1,3}){3}$/.test(publicIp) &&
+        !publicIp.startsWith('10.') &&
+        !publicIp.startsWith('127.') &&
+        !publicIp.startsWith('169.254.') &&
+        !publicIp.startsWith('192.168.') &&
+        !/^172\.(1[6-9]|2\d|3[01])\./.test(publicIp);
+
+      if (!publicIp || !isPublicIpv4) {
+        throw new ApiError({
+          status: 502,
+          code: 'UPCLOUD_INVALID_PUBLIC_IP',
+          title: 'UpCloud Public IP Unavailable',
+          detail: `Server ${uuid} did not report a valid public IPv4 address.`,
+        });
+      }
+
+      // 5. Wait for one-shot authenticated bundle receiver on port 8880 (allowed by UpCloud default firewall)
+      const directPort = 8880;
+      let receiverReady = false;
+      const readyStart = Date.now();
+      while (Date.now() - readyStart < 240_000) {
+        try {
+          const r = await fetch(`http://${publicIp}:${directPort}/ready`, {
+            headers: { 'X-Deploy-Token': uploadToken },
+            signal: AbortSignal.timeout(4000),
+          });
+          if (r.ok) {
+            receiverReady = true;
+            break;
+          }
+        } catch {
+          // VM still booting / installing Docker
+        }
+        await new Promise((r) => setTimeout(r, 4000));
+      }
+
+      if (!receiverReady) {
+        throw new ApiError({
+          status: 504,
+          code: 'UPCLOUD_RECEIVER_TIMEOUT',
+          title: 'Bootstrap Receiver Timeout',
+          detail: `UpCloud server ${uuid} (${publicIp}) did not start the bootstrap receiver within 4 minutes.`,
+        });
+      }
+
+      // 6. Upload SHA-256 verified bundle
+      const uploadRes = await fetch(`http://${publicIp}:${directPort}/upload`, {
+        method: 'POST',
+        headers: {
+          'X-Deploy-Token': uploadToken,
+          'Content-Type': 'application/gzip',
+        },
+        body: bundleBuffer,
+        signal: AbortSignal.timeout(60_000),
+      });
+      if (!uploadRes.ok) {
+        const errText = await uploadRes.text().catch(() => '');
+        throw new ApiError({
+          status: 502,
+          code: 'UPCLOUD_BUNDLE_UPLOAD_FAILED',
+          title: 'Bundle Upload Failed',
+          detail: `Upload to ${publicIp}:${directPort} returned HTTP ${uploadRes.status}: ${errText.slice(0, 200)}`,
+        });
+      }
+
+      // 7. Wait for Docker build + production container health check
+      let healthy = false;
+      let healthPayload: Record<string, unknown> | null = null;
+      const healthStart = Date.now();
+      while (Date.now() - healthStart < 300_000) {
+        await new Promise((r) => setTimeout(r, 5000));
+        try {
+          const hRes = await fetch(`http://${publicIp}:${directPort}/api/v1/health`, {
+            signal: AbortSignal.timeout(4000),
+          });
+          if (hRes.ok) {
+            const hJson = (await hRes.json().catch(() => ({}))) as Record<string, unknown>;
+            if (hJson.status === 'healthy') {
+              healthy = true;
+              healthPayload = hJson;
+              break;
+            }
+          }
+        } catch {
+          // Docker still building image
+        }
+      }
+
+      recordAudit({
+        actorEmail: authReq.authUser.email,
+        action: 'UPCLOUD_BUNDLE_DEPLOYED',
+        resource: `/api/v1/deploy/upcloud/${uuid}`,
+        method: 'POST',
+        status: healthy ? 'success' : 'denied',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(201).json({
+        configured: true,
+        deployed: true,
+        healthy,
+        replacedUuid: replaceUuid || null,
+        previousIp,
+        uuid,
+        title: latest.server?.title || title,
+        zone: latest.server?.zone || zone,
+        plan: usedPlan,
+        state: latest.server?.state || 'started',
+        publicIp,
+        bundleBytes: bundleBuffer.length,
+        bundleSha256: expectedSha256,
+        directUrl: `http://${publicIp}:${directPort}`,
+        healthUrl: `http://${publicIp}:${directPort}/api/v1/health`,
+        health: healthPayload,
+        portalUrl: 'https://portal.webmailclient.ai',
+        websiteUrl: 'https://webmailclient.ai',
+        nylasCallbackUrl: 'https://portal.webmailclient.ai/api/v1/nylas/callback',
+      });
+    } catch (err) {
+      next(err);
+    } finally {
+      await fs.unlink(tmpArchivePath).catch(() => {});
+    }
+  });
+
   app.get('/api/v1/deploy/upcloud/inspect', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
@@ -3780,14 +4139,25 @@ async function startServer() {
   let getWsClientCount = () => 0;
   const app = createApiApp({ getWsClientCount: () => getWsClientCount() });
 
-  // Mount Vite middleware in dev or static dist in production
+  // Mount Vite middleware in dev (initialized asynchronously so port 3000 binds immediately) or static dist in production
   if (!IS_PROD) {
-    const { createServer: createViteServer } = await import('vite');
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
+    const vitePromise = import('vite').then(({ createServer: createViteServer }) =>
+      createViteServer({
+        server: {
+          middlewareMode: true,
+          hmr: process.env.DISABLE_HMR === 'true' ? false : undefined,
+        },
+        appType: 'spa',
+      })
+    );
+    vitePromise.catch((err) => {
+      console.error('Failed to initialize Vite middleware:', err);
     });
-    app.use(vite.middlewares);
+    app.use((req, res, next) => {
+      vitePromise
+        .then((vite) => vite.middlewares(req, res, next))
+        .catch(next);
+    });
   } else {
     const distPath = path.resolve(process.cwd(), 'dist');
     const indexHtmlPath = path.join(distPath, 'index.html');

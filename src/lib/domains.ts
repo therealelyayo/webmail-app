@@ -1,6 +1,6 @@
 export const PRODUCT_WEBSITE_DOMAIN = 'webmailclient.ai';
 export const PORTAL_DOMAIN = 'portal.webmailclient.ai';
-export const DEFAULT_UPCLOUD_IP = '83.136.251.44';
+export const DEFAULT_UPCLOUD_IP = '94.237.63.5';
 
 export type SiteMode = 'website' | 'portal';
 

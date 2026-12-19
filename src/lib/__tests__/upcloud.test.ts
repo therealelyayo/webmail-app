@@ -100,3 +100,37 @@ test('buildUpCloudCreateServerPayload builds valid v1.3 payload with metadata en
   });
   assert.equal(ip, '94.237.10.20');
 });
+
+test('buildUpCloudBundleCloudInit validates token/SHA-256 and produces hardened one-shot receiver bootstrap', async () => {
+  const { buildUpCloudBundleCloudInit } = await import('../upcloud.ts');
+  const script = buildUpCloudBundleCloudInit({
+    uploadToken: 'a'.repeat(64),
+    expectedSha256: 'b'.repeat(64),
+    appUrl: 'https://portal.webmailclient.ai',
+    nylasClientId: 'cid_123',
+    nylasApiKey: 'key_456',
+    geminiApiKey: 'gem_789',
+  });
+  assert.match(script, /^#!\/bin\/bash/);
+  assert.match(script, /hmac\.compare_digest/);
+  assert.match(script, /chmod 600 \/etc\/webmailclient\/app\.env/);
+  assert.match(script, /docker build -t webmailclient:latest \/opt\/webmailclient/);
+  assert.match(script, /caddy:2-alpine/);
+
+  assert.throws(
+    () =>
+      buildUpCloudBundleCloudInit({
+        uploadToken: 'short-invalid',
+        expectedSha256: 'b'.repeat(64),
+      }),
+    /Invalid uploadToken/
+  );
+  assert.throws(
+    () =>
+      buildUpCloudBundleCloudInit({
+        uploadToken: 'a'.repeat(64),
+        expectedSha256: 'not-a-sha256',
+      }),
+    /Invalid expectedSha256/
+  );
+});
