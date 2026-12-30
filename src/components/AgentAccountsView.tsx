@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { filterNylasAgentAccounts } from '../lib/nylas';
 import type { NylasAgentAccount } from '../types/workspace';
+import { NylasKeyConfigCard } from './NylasKeyConfigCard';
 
 interface AgentAccountsSummary {
   totalGrants: number;
@@ -24,11 +25,20 @@ interface AgentAccountsSummary {
 interface AgentAccountsViewProps {
   configured: boolean;
   apiBase: string;
+  apiKeyPreview: string | null;
+  clientIdPreview: string | null;
+  configSaving: boolean;
   accounts: NylasAgentAccount[];
   summary: AgentAccountsSummary;
   activeMailboxGrantId: string | null;
   loading: boolean;
   error: string | null;
+  onSaveConfig: (input: {
+    apiKey: string;
+    clientId: string;
+    apiUri?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onResetConfig: () => Promise<boolean>;
   onRefresh: () => Promise<void>;
   onCreateAgent: (input: { email: string; name?: string }) => Promise<boolean>;
   onDeleteAgent: (grantId: string) => Promise<void>;
@@ -41,11 +51,16 @@ interface AgentAccountsViewProps {
 export function AgentAccountsView({
   configured,
   apiBase,
+  apiKeyPreview,
+  clientIdPreview,
+  configSaving,
   accounts,
   summary,
   activeMailboxGrantId,
   loading,
   error,
+  onSaveConfig,
+  onResetConfig,
   onRefresh,
   onCreateAgent,
   onDeleteAgent,
@@ -147,13 +162,28 @@ export function AgentAccountsView({
             <button
               type="button"
               onClick={() => setShowCreateForm((v) => !v)}
-              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors"
+              disabled={!configured}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-medium rounded-lg bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white transition-colors disabled:opacity-50"
             >
               {showCreateForm ? <X className="w-3.5 h-3.5" /> : <Plus className="w-3.5 h-3.5" />}
               {showCreateForm ? 'Cancel' : 'Add agent account'}
             </button>
           </div>
         </div>
+
+        {/* In-App Nylas API Key Request / Active Key Reset Panel */}
+        <NylasKeyConfigCard
+          configured={configured}
+          apiBase={apiBase}
+          apiKeyPreview={apiKeyPreview}
+          clientIdPreview={clientIdPreview}
+          saving={configSaving}
+          onSaveConfig={onSaveConfig}
+          onResetConfig={onResetConfig}
+          onConfiguredSuccess={() => {
+            void onRefresh();
+          }}
+        />
 
         {/* Live Usage Summary Strip */}
         <div className="grid grid-cols-2 lg:grid-cols-4 border border-slate-200 dark:border-slate-800 rounded-xl divide-y sm:divide-y-0 sm:divide-x divide-slate-200 dark:divide-slate-800 bg-[#F7F8FA] dark:bg-[#0F1521]">
@@ -183,15 +213,11 @@ export function AgentAccountsView({
           </div>
         </div>
 
-        {/* Error / Setup Notice */}
-        {error && (
+        {/* Error Notice (only for runtime API errors when configured) */}
+        {error && configured && (
           <div
             role="alert"
-            className={`px-4 py-3 text-xs border rounded-lg leading-relaxed ${
-              !configured
-                ? 'text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900'
-                : 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900'
-            }`}
+            className="px-4 py-3 text-xs border rounded-lg leading-relaxed text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900"
           >
             {error}
           </div>

@@ -1,7 +1,7 @@
 import 'dotenv/config';
 import { execFile } from 'node:child_process';
 import crypto from 'node:crypto';
-import fs from 'node:fs/promises';
+import fsPromises from 'node:fs/promises';
 import http from 'node:http';
 import os from 'node:os';
 import path from 'node:path';
@@ -110,6 +110,16 @@ import {
   verifyNowPaymentsIpnSignature,
   type CryptoOrderRecord,
 } from './src/lib/cryptoBilling.ts';
+import {
+  buildNylasConfigCookieHeader,
+  NYLAS_CONFIG_COOKIE_NAME,
+  NYLAS_CONFIG_HEADER_NAME,
+  parseCookieValue,
+  resolveEffectiveNylasConfig,
+  sealNylasRuntimeConfig,
+  validateNylasCredentialsInput,
+  type NylasRuntimeCredentials,
+} from './src/lib/nylasConfig.ts';
 import { buildRobotsTxt, buildSitemapXml, injectSeoHead } from './src/lib/seo.ts';
 import { OPENAPI_SPEC } from './src/server/openapi.ts';
 import type {
@@ -172,6 +182,8 @@ const store = {
   chatMessages: structuredClone(INITIAL_CHAT_MESSAGES) as ChatMessage[],
   sharedDocs: structuredClone(INITIAL_SHARED_DOCS) as SharedDocument[],
   nylasMailboxes: [] as ConnectedMailbox[],
+  nylasRuntimeConfig: null as NylasRuntimeCredentials | null,
+  nylasKeyReset: false,
   // Pre-configured salted scrypt hash (overridden whenever PORTAL_ACCESS_PASSWORD env secret is set)
   claimedPortalPasswordHash:
     'scrypt$37b8f30a0cbb230ce00a6c859460161d$90504dfef75a1b3be8e993c6404543b5ab5825fd127e8975f129b5aa9401c1f7d4ab9af97bab16f5de70394e2c8abb376b51a2d5c97b33a2dce78ec936357bd9' as string,
@@ -209,22 +221,33 @@ function pruneExpiredNylasStates() {
   }
 }
 
-function getNylasConfig() {
-  const clientId = (process.env.NYLAS_CLIENT_ID || '').trim();
-  const apiKey = (process.env.NYLAS_API_KEY || '').trim();
-  const apiBase = resolveNylasApiBase(process.env.NYLAS_API_URI);
-  const vercelUrl =
-    (process.env.VERCEL_PROJECT_PRODUCTION_URL || process.env.VERCEL_URL || '').trim();
-  const effectiveAppUrl =
-    (process.env.APP_URL || '').trim() || (vercelUrl ? `https://${vercelUrl}` : undefined);
-  const callbackUrl = getNylasCallbackUrl(effectiveAppUrl, PORT);
-  const configured = Boolean(
-    clientId &&
-      apiKey &&
-      clientId !== 'MY_NYLAS_CLIENT_ID' &&
-      apiKey !== 'MY_NYLAS_API_KEY'
-  );
-  return { clientId, apiKey, apiBase, callbackUrl, configured };
+function getNylasConfig(req?: Request) {
+  let sealedToken: string | undefined;
+  let requestOrigin: string | undefined;
+  if (req) {
+    const headerToken = req.headers[NYLAS_CONFIG_HEADER_NAME];
+    if (typeof headerToken === 'string' && headerToken.trim()) {
+      sealedToken = headerToken.trim();
+    } else {
+      sealedToken = parseCookieValue(req.headers.cookie, NYLAS_CONFIG_COOKIE_NAME);
+    }
+    const host = (req.headers['x-forwarded-host'] as string) || req.get('host');
+    const proto =
+      (req.headers['x-forwarded-proto'] as string)?.split(',')[0]?.trim() || req.protocol || 'https';
+    if (host) {
+      requestOrigin = `${proto}://${host}`;
+    }
+  }
+
+  return resolveEffectiveNylasConfig({
+    runtimeCredentials: store.nylasRuntimeConfig,
+    sealedToken,
+    sealingSecret: PORTAL_SESSION_SECRET,
+    keyReset: store.nylasKeyReset,
+    env: process.env,
+    fallbackPort: PORT,
+    requestOrigin,
+  });
 }
 
 function renderOAuthPopupHtml(payload: Record<string, unknown>, messageText: string): string {
@@ -1315,7 +1338,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
 
       if (requestedGrantId && folder !== 'drafts') {
         const mailbox = store.nylasMailboxes.find((m) => m.grantId === requestedGrantId);
-        const nylasCfg = getNylasConfig();
+        const nylasCfg = getNylasConfig(req);
         if (mailbox && nylasCfg.configured) {
           const effectiveFromEmail = customSenderEmail || mailbox.email;
           const effectiveFromName = customSenderName || mailbox.name || actor.name;
@@ -1441,7 +1464,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         if (nextFolder === 'trash' && msg.folder !== 'trash') {
           msg.trashedFromFolder = msg.folder;
           // Best-effort sync Trash folder move back to Nylas grant mailbox
-          const cfg = getNylasConfig();
+          const cfg = getNylasConfig(req);
           if (cfg.configured && msg.grantId && msg.nylasMessageId) {
             const mb = store.nylasMailboxes.find((m) => m.grantId === msg.grantId);
             const trashFolderId = findNylasTrashFolderId(mb?.folders);
@@ -1523,7 +1546,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         target.folder = 'trash';
         target.updatedAt = new Date().toISOString();
 
-        const cfg = getNylasConfig();
+        const cfg = getNylasConfig(req);
         if (cfg.configured && target.grantId && target.nylasMessageId) {
           const mb = store.nylasMailboxes.find((m) => m.grantId === target.grantId);
           const trashFolderId = findNylasTrashFolderId(mb?.folders);
@@ -1948,22 +1971,162 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     res.json({ data: summary });
   });
 
-  // --- Nylas v3 Hosted OAuth & Mailbox Integration Endpoints ---
+  // --- Nylas v3 Hosted OAuth, In-App Key Config & Mailbox Integration Endpoints ---
 
-  app.get('/api/v1/nylas/status', (_req: Request, res: Response) => {
-    const cfg = getNylasConfig();
+  const assertPortalOrJwt = (req: Request, actionDescription: string) => {
+    const portalToken = getRequestPortalToken(req);
+    const portalOk = verifyPortalSessionToken(portalToken, PORTAL_SESSION_SECRET).valid;
+    let jwtOk = false;
+    if (!portalOk && req.headers.authorization) {
+      try {
+        verifyWorkspaceToken(extractBearerToken(req.headers.authorization));
+        jwtOk = true;
+      } catch {
+        jwtOk = false;
+      }
+    }
+    if (!portalOk && !jwtOk) {
+      throw new ApiError({
+        status: 401,
+        code: 'PORTAL_LOCKED',
+        title: 'Portal Unlock Required',
+        detail: `Unlock the portal before ${actionDescription}.`,
+      });
+    }
+  };
+
+  app.get('/api/v1/nylas/status', (req: Request, res: Response) => {
+    const cfg = getNylasConfig(req);
     res.json({
       configured: cfg.configured,
+      requiresInAppKey: cfg.requiresInAppKey,
+      source: cfg.source,
       apiBase: cfg.apiBase,
       callbackUrl: cfg.callbackUrl,
+      apiKeyPreview: cfg.apiKeyPreview,
+      clientIdPreview: cfg.clientIdPreview,
       mailboxes: store.nylasMailboxes,
     });
+  });
+
+  // Configure or rotate Nylas v3 API Key & Client ID directly from inside the app
+  app.post('/api/v1/nylas/config', async (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      assertPortalOrJwt(req, 'configuring the Nylas API key');
+
+      const body = (req.body ?? {}) as Record<string, unknown>;
+      const validated = validateNylasCredentialsInput(body);
+      if (validated.fieldErrors || !validated.value) {
+        throw new ValidationError('Invalid Nylas credentials.', validated.fieldErrors);
+      }
+
+      const creds = validated.value;
+      const skipVerify = body.skipVerify === true;
+
+      if (!skipVerify) {
+        const probeRes = await fetch(`${creds.apiBase}/v3/grants?limit=1`, {
+          headers: {
+            Authorization: `Bearer ${creds.apiKey}`,
+            Accept: 'application/json',
+          },
+        }).catch(() => null);
+
+        if (!probeRes) {
+          throw new ApiError({
+            status: 502,
+            code: 'NYLAS_UNREACHABLE',
+            title: 'Could Not Reach Nylas API',
+            detail: `Unable to reach ${creds.apiBase}. Check your region (US vs EU) and try again.`,
+          });
+        }
+        if (probeRes.status === 401 || probeRes.status === 403) {
+          throw new ApiError({
+            status: 400,
+            code: 'NYLAS_KEY_INVALID',
+            title: 'Invalid Nylas API Key',
+            detail:
+              'Nylas rejected this API key (HTTP 401/403). Verify your Nylas v3 API Key and region (US/EU) in the Nylas Dashboard.',
+          });
+        }
+      }
+
+      store.nylasRuntimeConfig = creds;
+      store.nylasKeyReset = false;
+
+      const sealedToken = sealNylasRuntimeConfig(creds, PORTAL_SESSION_SECRET);
+      res.setHeader('Set-Cookie', buildNylasConfigCookieHeader(sealedToken, IS_PROD));
+
+      const cfg = getNylasConfig(req);
+      recordAudit({
+        actorEmail: authReq.authUser?.email || 'portal-admin',
+        action: 'NYLAS_API_KEY_CONFIGURED',
+        resource: '/api/v1/nylas/config',
+        method: 'POST',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(200).json({
+        configured: true,
+        requiresInAppKey: false,
+        source: 'in-app',
+        apiBase: creds.apiBase,
+        callbackUrl: cfg.callbackUrl,
+        apiKeyPreview: cfg.apiKeyPreview,
+        clientIdPreview: cfg.clientIdPreview,
+        configToken: sealedToken,
+      });
+    } catch (err) {
+      next(err);
+    }
+  });
+
+  // Reset / wipe the active Nylas API Key and return the app to in-app key request mode
+  app.delete('/api/v1/nylas/config', (req: Request, res: Response, next: NextFunction) => {
+    try {
+      const authReq = req as AuthenticatedRequest;
+      assertPortalOrJwt(req, 'resetting the Nylas API key');
+
+      store.nylasRuntimeConfig = null;
+      store.nylasKeyReset = true;
+      pendingNylasStates.clear();
+      store.nylasMailboxes = [];
+
+      res.setHeader('Set-Cookie', buildNylasConfigCookieHeader(null, IS_PROD));
+      const cfg = getNylasConfig();
+
+      recordAudit({
+        actorEmail: authReq.authUser?.email || 'portal-admin',
+        action: 'NYLAS_API_KEY_RESET',
+        resource: '/api/v1/nylas/config',
+        method: 'DELETE',
+        status: 'success',
+        ip: req.ip,
+        requestId: authReq.requestId,
+      });
+
+      res.status(200).json({
+        configured: false,
+        requiresInAppKey: true,
+        source: 'none',
+        reset: true,
+        apiBase: cfg.apiBase,
+        callbackUrl: cfg.callbackUrl,
+        apiKeyPreview: null,
+        clientIdPreview: null,
+        mailboxes: [],
+      });
+    } catch (err) {
+      next(err);
+    }
   });
 
   app.get('/api/v1/nylas/auth-url', (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       const rawProvider = typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : 'auto';
       const provider: NylasProvider = (ALLOWED_NYLAS_PROVIDERS as readonly string[]).includes(rawProvider)
         ? (rawProvider as NylasProvider)
@@ -1990,13 +2153,14 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       if (!cfg.configured) {
         res.status(200).json({
           configured: false,
+          requiresInAppKey: true,
           url: null,
           connectUrl,
           portalUrl,
           callbackUrl: cfg.callbackUrl,
           provider,
           email: loginHint || null,
-          detail: `Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets and register ${cfg.callbackUrl} as an Authorized Redirect URI in the Nylas Dashboard.`,
+          detail: `Enter your Nylas v3 API Key and Client ID in the app below, and register ${cfg.callbackUrl} as an Authorized Redirect URI in the Nylas Dashboard.`,
         });
         return;
       }
@@ -2030,6 +2194,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
 
       res.json({
         configured: true,
+        requiresInAppKey: false,
         url,
         connectUrl,
         portalUrl,
@@ -2047,7 +2212,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
   const handleNylasDirectConnect = (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       const rawProvider = typeof req.query.provider === 'string' ? req.query.provider.trim().toLowerCase() : 'auto';
       const provider: NylasProvider = (ALLOWED_NYLAS_PROVIDERS as readonly string[]).includes(rawProvider)
         ? (rawProvider as NylasProvider)
@@ -2063,10 +2228,11 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         if (wantsJson) {
           res.status(503).json({
             configured: false,
+            requiresInAppKey: true,
             url: null,
             provider,
             email: email || null,
-            detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in server environment secrets before connecting mailboxes.',
+            detail: 'Nylas API key is not configured yet. Sign in to the portal and enter your Nylas v3 API Key and Client ID in-app.',
           });
           return;
         }
@@ -2074,7 +2240,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
           .status(503)
           .type('html')
           .send(
-            `<!doctype html><html lang="en"><head><meta charset="utf-8"/><title>Nylas Not Configured</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 20px;color:#0f172a"><h2>Nylas OAuth Not Configured</h2><p>Set <code>NYLAS_CLIENT_ID</code> and <code>NYLAS_API_KEY</code> in server environment secrets before connecting mailboxes.</p></body></html>`
+            `<!doctype html><html lang="en"><head><meta charset="utf-8"/><title>Nylas Setup Required</title></head><body style="font-family:system-ui,sans-serif;max-width:520px;margin:48px auto;padding:0 20px;color:#0f172a"><h2>Nylas API Key Required</h2><p>Nylas credentials have been reset. Sign in to the portal and enter your Nylas v3 API Key and Client ID inside the app before connecting mailboxes.</p><p><a href="/" style="display:inline-block;padding:10px 14px;border-radius:8px;background:#1d4ed8;color:#fff;text-decoration:none;font-size:13px;font-weight:600">Open Portal Setup</a></p></body></html>`
           );
         return;
       }
@@ -2122,7 +2288,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
 
   const handleNylasCallback = async (req: Request, res: Response) => {
     const authReq = req as AuthenticatedRequest;
-    const cfg = getNylasConfig();
+    const cfg = getNylasConfig(req);
     const errorParam = typeof req.query.error === 'string' ? req.query.error : '';
     const errorDesc = typeof req.query.error_description === 'string' ? req.query.error_description : '';
     const code = typeof req.query.code === 'string' ? req.query.code.trim() : '';
@@ -2431,7 +2597,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       if (!/^[a-zA-Z0-9_-]+$/.test(grantId)) {
         throw new ValidationError('Invalid Nylas grant identifier.');
       }
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       if (!cfg.configured) {
         res.json({ configured: false, grantId, folders: [] });
         return;
@@ -2480,13 +2646,13 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         throw new NotFoundError('Connected Nylas mailbox', grantId);
       }
 
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       if (!cfg.configured) {
         throw new ApiError({
           status: 400,
           code: 'NYLAS_NOT_CONFIGURED',
-          title: 'Nylas Credentials Not Configured',
-          detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets before syncing mailboxes.',
+          title: 'Nylas API Key Required',
+          detail: 'Enter your Nylas v3 API Key and Client ID in the app before syncing mailboxes.',
         });
       }
 
@@ -2520,7 +2686,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
   app.post('/api/v1/nylas/sync-all', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       if (!cfg.configured || store.nylasMailboxes.length === 0) {
         res.json({
           configured: cfg.configured,
@@ -2583,7 +2749,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         return;
       }
 
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       const discovered: EmailMessage[] = [];
       const matchedGrantEmails = new Set<string>();
 
@@ -2719,11 +2885,15 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         });
       }
 
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       if (!cfg.configured) {
         res.status(200).json({
           configured: false,
+          requiresInAppKey: true,
+          source: cfg.source,
           apiBase: cfg.apiBase,
+          apiKeyPreview: null,
+          clientIdPreview: null,
           accounts: [],
           mailboxes: store.nylasMailboxes,
           summary: {
@@ -2732,7 +2902,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
             oauthGrants: 0,
             syncedMessages: store.messages.filter((m) => m.id.startsWith('nylas-')).length,
           },
-          detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets to manage Nylas Agent Accounts.',
+          detail: 'Enter your Nylas v3 API Key and Client ID in the app below to manage Nylas Agent Accounts.',
         });
         return;
       }
@@ -2780,7 +2950,11 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
       const agentAccountsCount = accounts.filter((a) => a.isAgentAccount).length;
       res.json({
         configured: true,
+        requiresInAppKey: false,
+        source: cfg.source,
         apiBase: cfg.apiBase,
+        apiKeyPreview: cfg.apiKeyPreview,
+        clientIdPreview: cfg.clientIdPreview,
         accounts,
         mailboxes: store.nylasMailboxes,
         summary: {
@@ -2798,13 +2972,13 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
   app.post('/api/v1/nylas/agents', requireJwt, async (req: Request, res: Response, next: NextFunction) => {
     try {
       const authReq = req as AuthenticatedRequest;
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       if (!cfg.configured) {
         throw new ApiError({
           status: 400,
           code: 'NYLAS_NOT_CONFIGURED',
-          title: 'Nylas Credentials Not Configured',
-          detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets before creating Agent Accounts.',
+          title: 'Nylas API Key Required',
+          detail: 'Enter your Nylas v3 API Key and Client ID in the app before creating Agent Accounts.',
         });
       }
 
@@ -2891,13 +3065,13 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         throw new ValidationError('Invalid Nylas grant identifier.');
       }
 
-      const cfg = getNylasConfig();
+      const cfg = getNylasConfig(req);
       if (!cfg.configured) {
         throw new ApiError({
           status: 400,
           code: 'NYLAS_NOT_CONFIGURED',
-          title: 'Nylas Credentials Not Configured',
-          detail: 'Set NYLAS_CLIENT_ID and NYLAS_API_KEY in AI Studio Secrets.',
+          title: 'Nylas API Key Required',
+          detail: 'Enter your Nylas v3 API Key and Client ID in the app first.',
         });
       }
 
@@ -3062,8 +3236,8 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         repoUrl,
         branch,
         appUrl: customAppUrl,
-        nylasClientId: process.env.NYLAS_CLIENT_ID,
-        nylasApiKey: process.env.NYLAS_API_KEY,
+        nylasClientId: '',
+        nylasApiKey: '',
         nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
         jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
         portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
@@ -3286,8 +3460,8 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         repoUrl,
         branch,
         appUrl: (process.env.UPCLOUD_APP_URL || '').trim() || 'https://portal.webmailclient.ai',
-        nylasClientId: process.env.NYLAS_CLIENT_ID,
-        nylasApiKey: process.env.NYLAS_API_KEY,
+        nylasClientId: '',
+        nylasApiKey: '',
         nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
         jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
         portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
@@ -3445,7 +3619,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         { maxBuffer: 10 * 1024 * 1024 }
       );
 
-      const bundleBuffer = await fs.readFile(tmpArchivePath);
+      const bundleBuffer = await fsPromises.readFile(tmpArchivePath);
       const expectedSha256 = crypto.createHash('sha256').update(bundleBuffer).digest('hex');
       const uploadToken = crypto.randomBytes(32).toString('hex');
 
@@ -3474,8 +3648,8 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
         uploadToken,
         expectedSha256,
         appUrl: (process.env.UPCLOUD_APP_URL || '').trim() || 'https://portal.webmailclient.ai',
-        nylasClientId: process.env.NYLAS_CLIENT_ID,
-        nylasApiKey: process.env.NYLAS_API_KEY,
+        nylasClientId: '',
+        nylasApiKey: '',
         nylasApiUri: process.env.NYLAS_API_URI || 'https://api.us.nylas.com',
         jwtSecret: process.env.JWT_SECRET || crypto.randomBytes(32).toString('hex'),
         portalAccessPassword: process.env.PORTAL_ACCESS_PASSWORD,
@@ -3733,7 +3907,7 @@ export function createApiApp(options?: { getWsClientCount?: () => number }) {
     } catch (err) {
       next(err);
     } finally {
-      await fs.unlink(tmpArchivePath).catch(() => {});
+      await fsPromises.unlink(tmpArchivePath).catch(() => {});
     }
   });
 

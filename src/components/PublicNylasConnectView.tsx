@@ -37,7 +37,7 @@ export function PublicNylasConnectView({
         if (!res.ok || !json.url) {
           setError(
             json.detail ||
-              'Nylas OAuth credentials (NYLAS_CLIENT_ID and NYLAS_API_KEY) are not configured on the server.'
+              'Nylas API key is not configured yet. Sign in to the portal and enter your Nylas v3 API Key and Client ID in-app.'
           );
           setLoading(false);
           return;

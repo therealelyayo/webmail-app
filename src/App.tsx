@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Menu, PenSquare, WifiOff } from 'lucide-react';
+import { KeyRound, Menu, PenSquare, WifiOff, X } from 'lucide-react';
 import { AgentAccountsView } from './components/AgentAccountsView';
 import { AiAssistantView } from './components/AiAssistantView';
 import { ApiAuditView } from './components/ApiAuditView';
@@ -63,6 +63,7 @@ function UnlockedPortalWorkspace({
   const [composeOpen, setComposeOpen] = useState(false);
   const [composeDraft, setComposeDraft] = useState<ComposeInitialDraft | null>(null);
   const [nylasModalOpen, setNylasModalOpen] = useState(initialMailboxParams.openModal);
+  const [nylasBannerDismissed, setNylasBannerDismissed] = useState(false);
   const [nylasInitialEmail] = useState<string | undefined>(initialMailboxParams.email);
   const [nylasInitialProvider] = useState(initialMailboxParams.provider);
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
@@ -210,6 +211,38 @@ function UnlockedPortalWorkspace({
           </div>
         )}
 
+        {/* In-App Nylas API Key Request Banner (shown when Nylas key is reset / not yet configured) */}
+        {!ws.nylasConfigured && !nylasBannerDismissed && ws.section !== 'agents' && (
+          <div
+            role="status"
+            className="px-4 py-2 bg-blue-50/90 dark:bg-blue-950/40 border-b border-blue-200 dark:border-blue-900/80 flex flex-wrap items-center justify-between gap-2 text-xs text-blue-950 dark:text-blue-100 shrink-0"
+          >
+            <span className="inline-flex items-center gap-2 min-w-0">
+              <KeyRound className="w-3.5 h-3.5 text-blue-700 dark:text-blue-400 shrink-0" />
+              <span>
+                Nylas API key is not configured yet — enter your Nylas v3 API Key and Client ID in-app to connect mailboxes &amp; Agent Accounts.
+              </span>
+            </span>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={() => setNylasModalOpen(true)}
+                className="px-2.5 py-1 text-xs font-semibold rounded-md bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white whitespace-nowrap"
+              >
+                Enter Nylas API Key
+              </button>
+              <button
+                type="button"
+                onClick={() => setNylasBannerDismissed(true)}
+                aria-label="Dismiss Nylas setup prompt"
+                className="p-1 rounded text-blue-700 dark:text-blue-300 hover:bg-blue-100 dark:hover:bg-blue-900/60"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            </div>
+          </div>
+        )}
+
         {ws.section === 'mail' && (
           <MailWorkspace
             messages={ws.messages}
@@ -301,11 +334,16 @@ function UnlockedPortalWorkspace({
           <AgentAccountsView
             configured={ws.nylasConfigured}
             apiBase={ws.nylasApiBase}
+            apiKeyPreview={ws.nylasApiKeyPreview}
+            clientIdPreview={ws.nylasClientIdPreview}
+            configSaving={ws.nylasConfigSaving}
             accounts={ws.agentAccounts}
             summary={ws.agentAccountsSummary}
             activeMailboxGrantId={ws.activeMailboxGrantId}
             loading={ws.agentAccountsLoading}
             error={ws.agentAccountsError}
+            onSaveConfig={ws.saveNylasConfig}
+            onResetConfig={ws.resetNylasConfig}
             onRefresh={ws.refreshAgentAccounts}
             onCreateAgent={ws.createAgentAccount}
             onDeleteAgent={ws.deleteAgentAccount}
@@ -418,6 +456,10 @@ function UnlockedPortalWorkspace({
             onUpdatePrefs={ws.updatePrefs}
             onSetTheme={ws.setTheme}
             onSetDensity={ws.setDensity}
+            nylasConfigured={ws.nylasConfigured}
+            nylasApiKeyPreview={ws.nylasApiKeyPreview}
+            nylasConfigSaving={ws.nylasConfigSaving}
+            onResetNylasConfig={ws.resetNylasConfig}
             connectedMailboxes={ws.connectedMailboxes}
             syncingAll={ws.syncingAllMailboxes}
             lastSyncAllAt={ws.lastSyncAllAt}
@@ -462,6 +504,9 @@ function UnlockedPortalWorkspace({
         configured={ws.nylasConfigured}
         apiBase={ws.nylasApiBase}
         callbackUrl={ws.nylasCallbackUrl}
+        apiKeyPreview={ws.nylasApiKeyPreview}
+        clientIdPreview={ws.nylasClientIdPreview}
+        configSaving={ws.nylasConfigSaving}
         mailboxes={ws.connectedMailboxes}
         activeMailboxGrantId={ws.activeMailboxGrantId}
         loading={ws.nylasLoading}
@@ -469,6 +514,8 @@ function UnlockedPortalWorkspace({
         generatedUrl={ws.generatedNylasUrl}
         initialEmail={nylasInitialEmail}
         initialProvider={nylasInitialProvider}
+        onSaveConfig={ws.saveNylasConfig}
+        onResetConfig={ws.resetNylasConfig}
         onGenerateUrl={ws.generateNylasAuthUrl}
         onConnect={ws.connectNylasMailbox}
         onSyncMailbox={(grantId) => ws.syncNylasMailbox(grantId)}

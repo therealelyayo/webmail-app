@@ -13,6 +13,7 @@ import {
 } from 'lucide-react';
 import { buildDirectMailboxConnectUrl, buildPortalAddMailboxUrl } from '../lib/nylas';
 import type { ConnectedMailbox, NylasProvider } from '../types/workspace';
+import { NylasKeyConfigCard } from './NylasKeyConfigCard';
 
 interface NylasMailboxModalProps {
   open: boolean;
@@ -20,6 +21,9 @@ interface NylasMailboxModalProps {
   configured: boolean;
   apiBase: string;
   callbackUrl: string;
+  apiKeyPreview: string | null;
+  clientIdPreview: string | null;
+  configSaving: boolean;
   mailboxes: ConnectedMailbox[];
   activeMailboxGrantId: string | null;
   loading: boolean;
@@ -27,6 +31,12 @@ interface NylasMailboxModalProps {
   generatedUrl: string | null;
   initialEmail?: string;
   initialProvider?: NylasProvider;
+  onSaveConfig: (input: {
+    apiKey: string;
+    clientId: string;
+    apiUri?: string;
+  }) => Promise<{ ok: boolean; error?: string }>;
+  onResetConfig: () => Promise<boolean>;
   onGenerateUrl: (provider: NylasProvider, loginHint?: string) => Promise<string | null>;
   onConnect: (provider: NylasProvider, loginHint?: string) => Promise<void>;
   onSyncMailbox: (grantId: string) => Promise<void>;
@@ -48,6 +58,9 @@ export function NylasMailboxModal({
   configured,
   apiBase,
   callbackUrl,
+  apiKeyPreview,
+  clientIdPreview,
+  configSaving,
   mailboxes,
   activeMailboxGrantId,
   loading,
@@ -55,6 +68,8 @@ export function NylasMailboxModal({
   generatedUrl,
   initialEmail,
   initialProvider,
+  onSaveConfig,
+  onResetConfig,
   onGenerateUrl,
   onConnect,
   onSyncMailbox,
@@ -181,7 +196,7 @@ export function NylasMailboxModal({
               </h2>
             </div>
             <p className="text-xs text-slate-500 dark:text-slate-400 mt-0.5">
-              Generate a Nylas v3 Hosted OAuth connect URL immediately, or pass <code className="font-mono">?email=</code> as a URL variable.
+              Enter or rotate your Nylas v3 API key in-app, generate a Hosted OAuth URL, or pass <code className="font-mono">?email=</code> as a URL variable.
             </p>
           </div>
           <button
@@ -196,8 +211,23 @@ export function NylasMailboxModal({
 
         {/* Body */}
         <div className="flex-1 overflow-y-auto grid grid-cols-1 lg:grid-cols-12 divide-y lg:divide-y-0 lg:divide-x divide-slate-200 dark:divide-slate-800">
-          {/* Left: Connect Mailbox & Generated URLs */}
-          <form onSubmit={handleSubmit} className="lg:col-span-7 p-5 space-y-4">
+          {/* Left: In-App API Key Setup + Connect Mailbox & Generated URLs */}
+          <div className="lg:col-span-7 p-5 space-y-4">
+            <NylasKeyConfigCard
+              compact
+              configured={configured}
+              apiBase={apiBase}
+              apiKeyPreview={apiKeyPreview}
+              clientIdPreview={clientIdPreview}
+              saving={configSaving}
+              onSaveConfig={onSaveConfig}
+              onResetConfig={onResetConfig}
+              onConfiguredSuccess={() => {
+                void onGenerateUrl(provider, validEmail);
+              }}
+            />
+
+            <form onSubmit={handleSubmit} className="space-y-4">
             <div className="flex items-center justify-between gap-2">
               <h3 className="font-display text-sm font-semibold text-slate-900 dark:text-white">
                 Add Mailbox with Nylas
@@ -209,18 +239,14 @@ export function NylasMailboxModal({
                     : 'text-amber-700 dark:text-amber-400'
                 }`}
               >
-                {configured ? 'OAuth Ready' : 'Secrets Required'}
+                {configured ? 'OAuth Ready' : 'Enter Nylas Key Above'}
               </span>
             </div>
 
-            {error && (
+            {error && configured && (
               <div
                 role="alert"
-                className={`px-3.5 py-2.5 text-xs border rounded-lg leading-relaxed ${
-                  !configured
-                    ? 'text-amber-800 dark:text-amber-200 bg-amber-50 dark:bg-amber-950/40 border-amber-200 dark:border-amber-900'
-                    : 'text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900'
-                }`}
+                className="px-3.5 py-2.5 text-xs border rounded-lg leading-relaxed text-red-700 dark:text-red-300 bg-red-50 dark:bg-red-950/40 border-red-200 dark:border-red-900"
               >
                 {error}
               </div>
@@ -325,7 +351,7 @@ export function NylasMailboxModal({
                       generatedUrl ||
                       (loading
                         ? 'Generating signed Nylas OAuth URL...'
-                        : 'Configure NYLAS_CLIENT_ID and NYLAS_API_KEY to generate a signed Nylas URL.')
+                        : 'Enter your Nylas v3 API Key and Client ID above to generate a signed URL.')
                     }
                     className="flex-1 min-w-0 px-2.5 py-1.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono text-[11px] text-slate-800 dark:text-slate-200 focus:outline-none"
                   />
@@ -393,11 +419,11 @@ export function NylasMailboxModal({
               </div>
             </div>
 
-            {/* Server OAuth Callback & Secrets Reference */}
+            {/* Server OAuth Callback URI Reference */}
             <div className="p-3.5 rounded-lg bg-slate-50 dark:bg-[#111827] border border-slate-200 dark:border-slate-800 space-y-2 text-xs">
               <div className="flex items-center gap-1.5 font-medium text-slate-800 dark:text-slate-200">
                 <KeyRound className="w-3.5 h-3.5 text-slate-500 dark:text-slate-400" />
-                Nylas Callback URI &amp; Server Secrets
+                Nylas Callback URI
               </div>
 
               <div className="flex items-center gap-1.5">
@@ -419,7 +445,8 @@ export function NylasMailboxModal({
                 API Endpoint: <code className="font-mono">{apiBase}</code> · Register the callback URI above in Nylas Dashboard → Hosted Auth.
               </p>
             </div>
-          </form>
+            </form>
+          </div>
 
           {/* Right: Connected Mailboxes */}
           <div className="lg:col-span-5 p-5 flex flex-col min-h-0 space-y-3.5 bg-slate-50/50 dark:bg-[#0B0F17]/60">

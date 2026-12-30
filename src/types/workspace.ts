@@ -218,5 +218,9 @@ export interface NylasStatusResponse {
   configured: boolean;
   apiBase: string;
   callbackUrl: string;
+  requiresInAppKey?: boolean;
+  source?: 'in-app' | 'env' | 'none';
+  apiKeyPreview?: string | null;
+  clientIdPreview?: string | null;
   mailboxes: ConnectedMailbox[];
 }

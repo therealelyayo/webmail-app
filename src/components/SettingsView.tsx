@@ -4,12 +4,14 @@ import {
   Code2,
   Folder,
   Image,
+  KeyRound,
   Lock,
   LogIn,
   LogOut,
   Mail,
   Moon,
   RefreshCw,
+  RotateCcw,
   Settings,
   Sun,
   Trash2,
@@ -24,6 +26,10 @@ interface SettingsViewProps {
   onUpdatePrefs: (patch: Partial<StoredPrefs>) => void;
   onSetTheme: (theme: 'light' | 'dark') => void;
   onSetDensity: (density: 'comfortable' | 'compact') => void;
+  nylasConfigured: boolean;
+  nylasApiKeyPreview: string | null;
+  nylasConfigSaving: boolean;
+  onResetNylasConfig: () => Promise<boolean>;
   connectedMailboxes: ConnectedMailbox[];
   syncingAll: boolean;
   lastSyncAllAt: string | null;
@@ -60,6 +66,10 @@ export function SettingsView({
   onUpdatePrefs,
   onSetTheme,
   onSetDensity,
+  nylasConfigured,
+  nylasApiKeyPreview,
+  nylasConfigSaving,
+  onResetNylasConfig,
   connectedMailboxes,
   syncingAll,
   lastSyncAllAt,
@@ -192,6 +202,47 @@ export function SettingsView({
                   </option>
                 ))}
               </select>
+            </div>
+
+            {/* Nylas v3 API Key (In-App Setup & Reset) */}
+            <div className="pt-2">
+              <div className="p-3.5 rounded-lg border border-slate-200 dark:border-slate-800 bg-white dark:bg-[#0B0F17] flex flex-wrap items-center justify-between gap-3">
+                <div className="flex items-start gap-2.5 min-w-0">
+                  <KeyRound className="w-4 h-4 text-blue-700 dark:text-blue-400 shrink-0 mt-0.5" />
+                  <div className="min-w-0">
+                    <p className="text-xs font-semibold text-slate-900 dark:text-white">
+                      Nylas v3 API Key
+                    </p>
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                      {nylasConfigured
+                        ? `Active key: ${nylasApiKeyPreview || 'Configured in-app'}`
+                        : 'Reset — enter your Nylas v3 API Key and Client ID in-app to enable OAuth & Agent Accounts.'}
+                    </p>
+                  </div>
+                </div>
+                <div className="flex items-center gap-2 shrink-0">
+                  {nylasConfigured ? (
+                    <button
+                      type="button"
+                      disabled={nylasConfigSaving}
+                      onClick={() => void onResetNylasConfig()}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md border border-red-200 dark:border-red-900 text-red-700 dark:text-red-300 bg-red-50/60 dark:bg-red-950/30 hover:bg-red-100 dark:hover:bg-red-950/60 disabled:opacity-50"
+                    >
+                      <RotateCcw className="w-3.5 h-3.5" />
+                      {nylasConfigSaving ? 'Resetting...' : 'Reset API Key'}
+                    </button>
+                  ) : (
+                    <button
+                      type="button"
+                      onClick={onOpenNylasModal}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-md bg-blue-700 hover:bg-blue-800 dark:bg-blue-600 dark:hover:bg-blue-500 text-white"
+                    >
+                      <KeyRound className="w-3.5 h-3.5" />
+                      Enter Nylas API Key
+                    </button>
+                  )}
+                </div>
+              </div>
             </div>
 
             {/* Connected Mailboxes Summary */}
